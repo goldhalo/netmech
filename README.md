@@ -188,6 +188,36 @@ Linux 是系统的 `libssl.so.3`。想要单文件交付就把 OpenSSL 静态链
 完整说明（指纹怎么算、失败怎么观察、已知取舍、手工验证）见
 [`docs/TLS.md`](docs/TLS.md)。
 
+## 协程（可选，C++20）
+
+库本体仍是 **C++17**、回调式 API；`include/netmech/coro.hpp` 是一个**可选的 header-only
+C++20 协程适配层**（不在 `netmech/net.hpp` 里 include，C++17 用户完全不受影响）：
+
+```cpp
+#include <netmech/coro.hpp>
+using netmech::coro::task;
+
+task echo_loop(netmech::coro::CoroConn& c) {
+    std::array<std::uint8_t, 4096> buf{};
+    for (;;) {
+        auto r = co_await c.read({nullptr, buf.data(), buf.size()});
+        if (r.ec) break;
+        auto w = co_await c.write({nullptr, buf.data(), r.n});
+        if (w.ec) break;
+    }
+}
+
+auto link = std::make_shared<netmech::coro::CoroLinkable>(echo_loop);
+mech->listen({"127.0.0.1", 0}, link);          // 每条连接一个协程
+```
+
+- 它**不提升底层网络吞吐**（仍是同一套 Asio io_context / 同一套 syscall）；
+  收益是状态机写法：读写序列、关闭/错误路径、多步协议写成线性代码，
+  每连接一个协程帧代替手写状态变量 + 回调链；
+- 构建选项 `-DNETMECH_COROUTINES=ON` 才会构建协程回归与基准（默认 OFF）；
+  使用方需要 C++20（`/std:c++20` 或 `-std=c++20`）；
+- 详细契约、生命周期、基准数据见 [`docs/coroutines.md`](docs/coroutines.md)。
+
 ## 三个必须知道的约束
 
 ### ① 必须保持一笔读在途
@@ -389,6 +419,7 @@ docs/               设计文档与 API 说明
 |---|---|
 | [`docs/API.md`](docs/API.md) | 逐个接口的语义、返回值、失败原因 |
 | [`docs/TLS.md`](docs/TLS.md) | 进程内 TLS：配置、指纹 pin、握手语义、已知取舍、手工验证 |
+| [`docs/coroutines.md`](docs/coroutines.md) | 可选 C++20 协程适配层：用法、契约对齐、基准数据、适用范围 |
 | [`docs/design/overview-design.md`](docs/design/overview-design.md) | 设计取舍、线程模型、压测数据、实施记录 |
 
 ---

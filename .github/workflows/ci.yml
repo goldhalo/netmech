@@ -327,6 +327,55 @@ jobs:
   # ---------------------------------------------------------------------------
   # 基准 smoke（非门禁）：只验证 bench 能构建、能跑出数值，不比较性能数字。
   # ---------------------------------------------------------------------------
+  coroutines:
+    name: Linux / ${{ matrix.compiler }} / C++20 coroutines
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            sudo apt-get install -y g++
+          else
+            clang++ --version || { echo "::error::runner 上没有预装 clang++"; exit 1; }
+          fi
+
+      - name: 配置（C++20 协程测试 + 基准）
+        run: |
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            export CC=gcc CXX=g++
+          else
+            export CC=clang CXX=clang++
+          fi
+          cmake -S . -B build-coro -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DNETMECH_WARNINGS_AS_ERRORS=ON \
+                -DNETMECH_COROUTINES=ON \
+                -DNETMECH_BUILD_BENCH=ON
+
+      - name: 构建
+        run: cmake --build build-coro --parallel
+
+      - name: 测试（含 C++20 协程回归 netmech_coro_ut）
+        run: ctest --test-dir build-coro --output-on-failure --timeout 120
+
+      - name: 协程基准冒烟（非门禁）
+        run: |
+          set +e
+          timeout 120 ./build-coro/bin/bench_coro 2000 1 32 1 > /tmp/bench_coro.log 2>&1
+          cat /tmp/bench_coro.log || true
+          if grep -q 'MEDIAN' /tmp/bench_coro.log; then exit 0; fi
+          echo "::warning title=bench_coro::没有产生 MEDIAN 输出（非门禁）"
+
   bench-smoke:
     name: Bench / smoke
     runs-on: ubuntu-latest

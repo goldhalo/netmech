@@ -7,6 +7,30 @@
 
 ---
 
+## [未发布]
+
+### 新增
+
+**C++20 协程适配层（可选，默认不构建测试；公共头 `netmech/coro.hpp`）**
+
+- `netmech/coro.hpp`（header-only，仅 C++20 编译单元可用；不在 `netmech/net.hpp` 中 include）：
+  - `coro::task`（仅 `void`）、`coro::CoroConn`（`ConnHandler` 实现，提供
+    `co_await read/write`、`close`、`conn()`）、`coro::CoroLinkable`（可直接交给
+    `Mechanism::listen/connect`，每条连接独立协程）、`coro::CoroLinkOptions`
+    （`on_fail` / `on_exception` / `on_linkdown`）；
+  - 契约与回调 API 对齐：单读在途、写序列化、关闭时在途操作以错误完成、
+    body 返回/抛异常自动关闭连接、`on_close` 后释放 `Conn` 防成环；
+  - `on_exception` 捕获 body 异常，不写 stderr、不 terminate。
+- CMake：`-DNETMECH_COROUTINES=ON` 构建 `netmech_coro_ut`（C++20 独立测试目标）
+  与 `bench_coro`（`bench/coro/bench_coro.cpp`，回调 vs 协程 echo 往返对比）；
+  默认 OFF，库本体与既有测试仍全部 C++17。
+- CI：新增 `Linux / gcc|clang / C++20 coroutines` job（构建 + 跑 `netmech_coro_ut` +
+  `bench_coro` 冒烟）。
+- 基准（本机 WSL / gcc 15，1 条 io 线程、20000 条×3 轮、32 字节 echo 往返）：
+  回调 mean≈19.3µs、协程 mean≈19.6µs（p50≈17.5µs / 17.6µs），allocs/op 两者≈6.20；
+  多 io 线程时连接落点会带来 ~19µs vs ~110µs 的噪声跳变，属调度/跨线程因素，
+  不能据此比较两种写法（详见 `docs/coroutines.md`）。
+
 ## [0.91.0] - 2026-11-15
 
 ### 新增

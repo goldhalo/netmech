@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 #  netmech —— 网络通信库（C++17 / 独立 Asio / 无 C++20）
 #
 #  独立可构建工程：
@@ -60,6 +60,7 @@ endif()
 option(NETMECH_BUILD_TESTS    "构建 netmech 单元测试" ON)
 option(NETMECH_BUILD_EXAMPLES "构建 netmech 示例（echo server/client）" ON)
 option(NETMECH_BUILD_BENCH    "构建 netmech 性能基准（默认 OFF）" OFF)
+option(NETMECH_COROUTINES     "构建 C++20 协程适配层（netmech/coro.hpp）的测试/基准（默认 OFF）" OFF)
 option(NETMECH_WARNINGS_AS_ERRORS
        "把**库与示例**的编译告警当错误（CI 用，默认 OFF；test/ 不受此约束）" OFF)
 
@@ -390,6 +391,31 @@ if(NETMECH_BUILD_TESTS)
                 set_tests_properties(netmech_multi_so PROPERTIES TIMEOUT 60)
             endif()
         endif()
+
+        # -----------------------------------------------------------------
+        # C++20 协程适配层（可选，默认 OFF）：单独一个 C++20 可执行文件。
+        # 库本体仍是 C++17；coro.hpp 是 header-only，只在这个目标里以 C++20
+        # 编译，因此默认构建完全不受影响。
+        # -----------------------------------------------------------------
+        if(NETMECH_COROUTINES)
+            file(GLOB NETMECH_CORO_TEST_SOURCES CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/coro/*.cpp")
+            if(NETMECH_CORO_TEST_SOURCES)
+                add_executable(netmech_coro_ut ${NETMECH_CORO_TEST_SOURCES})
+                set_target_properties(netmech_coro_ut PROPERTIES
+                    FOLDER "netmech/test"
+                    CXX_STANDARD 20
+                    CXX_STANDARD_REQUIRED ON
+                    CXX_EXTENSIONS OFF)
+                target_include_directories(netmech_coro_ut PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test")
+                target_link_libraries(netmech_coro_ut PRIVATE netmech)
+                add_test(NAME netmech_coro_ut COMMAND netmech_coro_ut)
+                set_tests_properties(netmech_coro_ut PROPERTIES
+                    TIMEOUT 120
+                    WORKING_DIRECTORY "${NETMECH_OUTPUT_DIR}")
+            endif()
+        endif()
     endif()
 endif()
 
@@ -414,6 +440,21 @@ if(NETMECH_BUILD_BENCH)
         set_target_properties(${name} PROPERTIES FOLDER "netmech/bench")
         target_link_libraries(${name} PRIVATE netmech)
     endforeach()
+    # 协程基准单独放 bench/coro/（C++20），不混进上面的 C++17 glob。
+    if(NETMECH_COROUTINES)
+        file(GLOB NETMECH_CORO_BENCH_SOURCES CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/bench/coro/*.cpp")
+        foreach(src ${NETMECH_CORO_BENCH_SOURCES})
+            get_filename_component(name ${src} NAME_WE)
+            add_executable(${name} ${src})
+            set_target_properties(${name} PROPERTIES
+                FOLDER "netmech/bench"
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF)
+            target_link_libraries(${name} PRIVATE netmech)
+        endforeach()
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
