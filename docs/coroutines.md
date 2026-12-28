@@ -136,3 +136,18 @@ cmake --build build-coro --target bench_coro netmech_coro_ut --parallel
 6. `coro_value_task_awaited`：`task<T>` 带返回值的子协程被 body `co_await`；
 7. `coro_value_task_exception_propagates`：子协程抛异常在 `await_resume` 重抛，
    被 body 的 promise 捕获并交给 `on_exception`。
+
+## 8. 应用层协程辅助（参考实现）
+
+三个协议库各自提供了一个 **header-only、C++20、可选** 的协程辅助头（不改变原有回调 API），
+都可以直接配 `netmech::coro::CoroConn` 使用：
+
+| 库 | 头文件 | 提供的 `co_await` | 端到端测试（CMake 选项，默认 OFF） |
+|---|---|---|---|
+| modbusmech | `modbusmech/coro_master.hpp` | `read_coils/read_discrete_inputs/read_holding_registers/read_input_registers/write_single_coil/write_single_register/write_multiple_coils/write_multiple_registers`（Modbus TCP，MBAP 事务匹配） | `modbusmech_coro_ut`（真实 Slave，01/03/04/05/06/0F/10 + 异常响应） |
+| httpmech | `httpmech/coro_client.hpp` | `httpmech::coro::request(conn, RequestSpec, RequestOptions)`（Content-Length / chunked / HEAD / keep-alive） | `httpmech_coro_ut`（真实 HttpServer：GET/POST/chunked 流式/HEAD/404） |
+| rtspmech | `rtspmech/coro_client.hpp` | `rtspmech::coro::request(conn, RequestBuilder)`（RTSP 控制面；解析 `$` 帧仍走 RtspClient） | `rtspmech_coro_ut`（真实 RtspServer：OPTIONS/DESCRIBE/SETUP/PLAY/404） |
+
+共同边界：顺序一笔在途（不做流水线）、不内置超时/重试/认证重放、只覆盖各自的
+客户端请求-响应路径；现有回调/阻塞 API（`Master`/`AsyncMaster`、`HttpClient`、
+`RtspClient`）保持原样，可按场景逐段替换。

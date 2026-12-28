@@ -601,11 +601,15 @@ jobs:
         run: |
           FAIL=0
           # 只看代码，跳过纯注释行（注释里提到 std::span / boost:: 是正常的）
+          # 例外（唯一允许的 C++20 区域）：可选 header-only 协程适配层
+          #   include/netmech/coro.hpp 与它的 C++20 测试 test/coro/；
+          #   库本体与其余测试仍必须保持 C++17。
           for pat in 'co_await' 'co_return' 'co_yield' 'std::span' 'std::format' \
                      'std::jthread' 'std::atomic_ref' '\bconcept\b' '\branges::' '<=>'; do
             hits=$(grep -rEn "$pat" include/ src/ example/ test/ \
                      --include='*.hpp' --include='*.cpp' 2>/dev/null \
-                   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+                   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
+                   | grep -vE '^(include/netmech/coro\.hpp|test/coro/)' || true)
             if [ -n "$hits" ]; then
               echo "❌ 发现禁止的构造: $pat"
               echo "$hits"
@@ -613,7 +617,7 @@ jobs:
             fi
           done
           if [ $FAIL -eq 1 ]; then exit 1; fi
-          echo "✅ 未发现 C++20 构造"
+          echo "✅ 未发现 C++20 构造（coro.hpp 与 test/coro 例外）"
 
       - name: 检查第三方头依赖边界（Boost / OpenSSL）
         run: |
@@ -693,8 +697,11 @@ jobs:
           FAIL=0
           for h in include/netmech/*.hpp; do
             name=$(basename "$h" .hpp)
+            std=c++17
+            # 唯一的 C++20 公共头：可选协程适配层
+            [ "$name" = "coro" ] && std=c++20
             printf '#include <netmech/%s.hpp>\nint main(){return 0;}\n' "$name" > /tmp/one.cpp
-            if ! g++ -std=c++17 -fsyntax-only -Wall -Wextra \
+            if ! g++ -std=$std -fsyntax-only -Wall -Wextra \
                  -Iinclude -Ithirdparty/asio/include /tmp/one.cpp; then
               echo "❌ $name.hpp 不能单独包含"
               FAIL=1
