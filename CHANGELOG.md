@@ -27,7 +27,7 @@
 - CI：新增 `Linux / gcc|clang / C++20 coroutines` job（构建 + 跑 `netmech_coro_ut` +
   `bench_coro` 冒烟）。
 - 基准（本机 WSL / gcc 15，1 条 io 线程、20000 条×3 轮、32 字节 echo 往返）：
-  回调 mean≈19.3µs、协程 mean≈19.6µs（p50≈17.5µs / 17.6µs），allocs/op 两者≈6.20；
+  回调 mean≈19.6µs、协程 mean≈19.6µs（p50≈17.6µs / 17.7µs），allocs/op 两者≈6.20；
   多 io 线程时连接落点会带来 ~19µs vs ~110µs 的噪声跳变，属调度/跨线程因素，
   不能据此比较两种写法（详见 `docs/coroutines.md`）。
 
