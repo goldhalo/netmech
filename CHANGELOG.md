@@ -14,13 +14,13 @@
 **C++20 协程适配层（可选，默认不构建测试；公共头 `netmech/coro.hpp`）**
 
 - `netmech/coro.hpp`（header-only，仅 C++20 编译单元可用；不在 `netmech/net.hpp` 中 include）：
-  - `coro::task`（仅 `void`）、`coro::CoroConn`（`ConnHandler` 实现，提供
+  - `coro::task<>`（void）与 `coro::task<T>`（带返回值、可被 `co_await`，用于可复用的异步步骤）、`coro::CoroConn`（`ConnHandler` 实现，提供
     `co_await read/write`、`close`、`conn()`）、`coro::CoroLinkable`（可直接交给
     `Mechanism::listen/connect`，每条连接独立协程）、`coro::CoroLinkOptions`
     （`on_fail` / `on_exception` / `on_linkdown`）；
   - 契约与回调 API 对齐：单读在途、写序列化、关闭时在途操作以错误完成、
     body 返回/抛异常自动关闭连接、`on_close` 后释放 `Conn` 防成环；
-  - `on_exception` 捕获 body 异常，不写 stderr、不 terminate。
+  - `on_exception` 捕获 body 异常（含被 `co_await` 的子协程异常），不写 stderr、不 terminate。
 - CMake：`-DNETMECH_COROUTINES=ON` 构建 `netmech_coro_ut`（C++20 独立测试目标）
   与 `bench_coro`（`bench/coro/bench_coro.cpp`，回调 vs 协程 echo 往返对比）；
   默认 OFF，库本体与既有测试仍全部 C++17。

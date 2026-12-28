@@ -17,10 +17,10 @@
 
 ```cpp
 #include <netmech/coro.hpp>
-using netmech::coro::task;
+using netmech::coro::task;   // task<> = task<void>
 using netmech::coro::CoroConn;
 
-task echo_loop(CoroConn& c) {
+task<> echo_loop(CoroConn& c) {
     std::array<std::uint8_t, 4096> buf{};
     for (;;) {
         auto r = co_await c.read({nullptr, buf.data(), buf.size()});
@@ -37,7 +37,7 @@ mech->listen({"127.0.0.1", 0}, std::weak_ptr<netmech::Linkable>(link));
 
 // 客户端（同一套 CoroLinkable）
 auto cli = std::make_shared<netmech::coro::CoroLinkable>(
-    [](CoroConn& c) -> task {
+    [](CoroConn& c) -> task<> {
         const std::string req = "ping";
         auto w = co_await c.write({nullptr, req.data(), req.size()});
         std::array<std::uint8_t, 64> rx{};
@@ -124,7 +124,7 @@ cmake --build build-coro --target bench_coro netmech_coro_ut --parallel
 
 ## 7. 测试
 
-`test/coro/test_coro.cpp`（`netmech_coro_ut`，5 用例 / 41 断言）：
+`test/coro/test_coro.cpp`（`netmech_coro_ut`，7 用例 / 54 断言）：
 
 1. `coro_echo_roundtrip`：分片读、多消息、协程局部 buffer 跨 `co_await` 存活；
 2. `coro_body_return_closes_connection`：body 返回后自动关闭，对端 `co_await read`
@@ -132,4 +132,7 @@ cmake --build build-coro --target bench_coro netmech_coro_ut --parallel
 3. `coro_exception_reports_and_closes`：body 抛异常 → `on_exception` 收到原文，
    对端读到错误；
 4. `coro_linkfail_callback`：连接被拒 → `on_fail` 收到，不启动协程；
-5. `coro_multiple_connections`：4 条连接各自独立协程并发 echo。
+5. `coro_multiple_connections`：4 条连接各自独立协程并发 echo；
+6. `coro_value_task_awaited`：`task<T>` 带返回值的子协程被 body `co_await`；
+7. `coro_value_task_exception_propagates`：子协程抛异常在 `await_resume` 重抛，
+   被 body 的 promise 捕获并交给 `on_exception`。

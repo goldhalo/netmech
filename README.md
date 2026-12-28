@@ -195,9 +195,9 @@ C++20 协程适配层**（不在 `netmech/net.hpp` 里 include，C++17 用户完
 
 ```cpp
 #include <netmech/coro.hpp>
-using netmech::coro::task;
+using netmech::coro::task;   // task<> = task<void>
 
-task echo_loop(netmech::coro::CoroConn& c) {
+task<> echo_loop(netmech::coro::CoroConn& c) {
     std::array<std::uint8_t, 4096> buf{};
     for (;;) {
         auto r = co_await c.read({nullptr, buf.data(), buf.size()});

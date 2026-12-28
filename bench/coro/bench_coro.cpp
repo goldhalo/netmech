@@ -285,7 +285,7 @@ private:
 // ---------------------------------------------------------------------------
 // 客户端 B：协程（同一个协议：写 → 读齐 echo → 下一条）
 // ---------------------------------------------------------------------------
-task pingpong_body(CoroConn& c, int n, std::string msg, std::shared_ptr<ClientOutcome> out)
+task<> pingpong_body(CoroConn& c, int n, std::string msg, std::shared_ptr<ClientOutcome> out)
 {
     std::vector<std::uint64_t> samples;
     samples.reserve(static_cast<std::size_t>(n));
@@ -326,7 +326,7 @@ RunResult run_once(Mechanism& mech, const Address& target, bool coro_mode, int m
     std::shared_ptr<Linkable> link;
     if (coro_mode) {
         link = std::make_shared<CoroLinkable>(
-            [messages, msg, out](CoroConn& c) -> task {
+            [messages, msg, out](CoroConn& c) -> task<> {
                 return pingpong_body(c, messages, msg, out);
             });
     } else {

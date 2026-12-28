@@ -63,7 +63,7 @@
 //  #include <netmech/coro.hpp>
 //  using netmech::coro::task;
 //
-//  task echo_loop(netmech::coro::CoroConn& c) {
+//  task<> echo_loop(netmech::coro::CoroConn& c) {
 //      std::array<std::uint8_t, 4096> buf{};
 //      for (;;) {
 //          auto r = co_await c.read({nullptr, buf.data(), buf.size()});
@@ -106,8 +106,10 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include "netmech/common.hpp"
@@ -122,12 +124,21 @@ class CoroConn;
 class ReadAwaiter;
 class WriteAwaiter;
 
-/// 协程的返回类型（仅支持 `void`：连接处理流程没有返回值，结果通过连接写回
-/// 或 `CoroLinkOptions` 回调交付）。
+/// 协程的返回类型（`task<>` = `task<void>`：连接处理流程没有返回值，结果通过
+/// 连接写回或 `CoroLinkOptions` 回调交付；需要返回值的可复用异步步骤用
+/// `task<T>`，见下方主模板）。
 ///
 /// 惰性启动：`initial_suspend` 挂起；由 `CoroConn` 在 `on_open()` 里 `resume()`。
 /// 帧的所有权归持有 `task` 的对象（通常是 `CoroConn`）；`task` 析构时销毁帧。
-class task {
+template <class T = void>
+class task;
+
+/// 协程的返回类型（`void` 特化）。
+///
+/// 惰性启动：`initial_suspend` 挂起；由 `CoroConn` 在 `on_open()` 里 `resume()`。
+/// 帧的所有权归持有 `task` 的对象（通常是 `CoroConn`）；`task` 析构时销毁帧。
+template <>
+class task<void> {
 public:
     struct promise_type {
         std::exception_ptr exception;
@@ -189,6 +200,132 @@ private:
     std::coroutine_handle<promise_type> m_handle;
 };
 
+/// 带返回值的协程类型：用在「一段可复用的异步步骤」上（例如应用层的
+/// `co_await modbusmech::coro::read_holding_registers(conn, ...)`）。
+///
+/// 与 `task<void>` 一样是惰性启动、帧归持有者所有；区别是它可以被 `co_await`：
+///
+/// ```cpp
+/// task<int> answer() { co_return 42; }
+/// task<> body(netmech::coro::CoroConn& c) { int x = co_await answer(); }
+/// ```
+///
+/// 注意：被 `co_await` 的 `task<T>` 必须是**右值**（临时对象或 `std::move`），
+/// 这样它的帧会在 `co_await` 表达式结束时随临时对象一起销毁；也可以把 task
+/// 存成局部变量，作用域结束时销毁（帧活到那时，足够安全）。
+template <class T>
+class task {
+public:
+    static_assert(!std::is_void_v<T>, "void 请用 task<>（特化）");
+
+    struct promise_type {
+        std::optional<T>        value;
+        std::exception_ptr      exception;
+        std::coroutine_handle<> continuation;
+
+        task get_return_object() noexcept
+        {
+            return task{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+
+        struct final_awaiter {
+            bool await_ready() const noexcept { return false; }
+            std::coroutine_handle<> await_suspend(
+                std::coroutine_handle<promise_type> h) noexcept
+            {
+                // 对称转移回调用方（若无人 co_await，则停在挂起状态等持有者 resume）
+                return h.promise().continuation ? h.promise().continuation
+                                                : std::noop_coroutine();
+            }
+            void await_resume() noexcept {}
+        };
+        final_awaiter final_suspend() noexcept { return {}; }
+
+        template <class U>
+        void return_value(U&& v)
+        {
+            value.emplace(std::forward<U>(v));
+        }
+        void unhandled_exception() noexcept { exception = std::current_exception(); }
+    };
+
+    task() noexcept = default;
+    explicit task(std::coroutine_handle<promise_type> h) noexcept : m_handle(h) {}
+    task(task&& other) noexcept : m_handle(std::exchange(other.m_handle, {})) {}
+    task& operator=(task&& other) noexcept
+    {
+        if (this != &other) {
+            destroy();
+            m_handle = std::exchange(other.m_handle, {});
+        }
+        return *this;
+    }
+    task(const task&) = delete;
+    task& operator=(const task&) = delete;
+    ~task() { destroy(); }
+
+    explicit operator bool() const noexcept { return static_cast<bool>(m_handle); }
+    bool done() const noexcept { return m_handle && m_handle.done(); }
+    void resume() { if (m_handle) m_handle.resume(); }
+    std::exception_ptr exception() const noexcept
+    {
+        return m_handle ? m_handle.promise().exception : std::exception_ptr{};
+    }
+    void destroy() noexcept
+    {
+        if (m_handle) {
+            m_handle.destroy();
+            m_handle = {};
+        }
+    }
+
+    /// co_await 用：启动子协程（对称转移），子协程结束时回到调用方。
+    auto operator co_await() & noexcept
+    {
+        struct awaiter {
+            std::coroutine_handle<promise_type> h;
+            bool await_ready() const noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept
+            {
+                h.promise().continuation = caller;
+                return h;
+            }
+            T await_resume()
+            {
+                if (h.promise().exception) {
+                    std::rethrow_exception(h.promise().exception);
+                }
+                return std::move(*h.promise().value);
+            }
+        };
+        return awaiter{m_handle};
+    }
+    auto operator co_await() && noexcept
+    {
+        struct awaiter {
+            std::coroutine_handle<promise_type> h;
+            bool await_ready() const noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept
+            {
+                h.promise().continuation = caller;
+                return h;
+            }
+            T await_resume()
+            {
+                if (h.promise().exception) {
+                    std::rethrow_exception(h.promise().exception);
+                }
+                return std::move(*h.promise().value);
+            }
+        };
+        return awaiter{m_handle};
+    }
+
+private:
+    std::coroutine_handle<promise_type> m_handle;
+};
+
 /// `co_await conn.read(...)` 的结果：错误码 + 实际读到的字节数。
 /// 数据写在调用方传入的 `Buf::data` 指向的内存里（netmech 不改这块语义）。
 struct read_result {
@@ -202,8 +339,8 @@ struct write_result {
     std::size_t     n = 0;
 };
 
-/// 一条连接上的协程 body 签名：`task body(CoroConn& self)`。
-using Body = std::function<task(CoroConn&)>;
+/// 一条连接上的协程 body 签名：`task<> body(CoroConn& self)`。
+using Body = std::function<task<>(CoroConn&)>;
 
 /// `CoroLinkable` 的辅助回调（都可空）。
 struct CoroLinkOptions {
@@ -298,7 +435,7 @@ private:
     std::function<void(std::exception_ptr)>  m_on_exception;
 
     std::shared_ptr<Conn> m_conn;
-    task                  m_task;
+    task<>                m_task;
     bool                  m_closed = false;
 
     std::coroutine_handle<> m_read_waiter;
