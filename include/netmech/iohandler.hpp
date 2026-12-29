@@ -41,6 +41,7 @@
 
 #include "netmech/export.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <system_error>
@@ -79,6 +80,44 @@ struct IdleInfo {
 
     /// 还有没有挽回余地：`missed < limit` 为 true（此时库不会关闭连接）。
     [[nodiscard]] bool has_grace() const noexcept { return missed < limit; }
+};
+
+// =============================================================================
+//  散集写（write_parts）的完成视图与接收器
+// =============================================================================
+
+/// 一次散集写请求的缓冲区视图。
+///
+/// @note 仅在 `WritePartsHandler::on_write_parts()` 调用期间有效，指向库内
+///       保存的缓冲区描述符数组，**不要在回调之外保存**。
+///       缓冲区的 `owner` 在此期间仍被库持有，回调返回后才释放。
+struct WriteView {
+    const ConstBuf* parts = nullptr;
+    std::size_t     count = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+};
+
+/// 散集写完成回调。
+///
+/// 一次 `Conn::write_parts()` 对应恰好一次 `on_write_parts()`，即使这次写
+/// 被底层拆成多次系统调用、或一个 batch 里包含多笔请求：
+///  - @p ec 为空：请求的全部字节已经交给内核；@p n == 各 part 大小之和；
+///  - @p ec 非空：请求未完整写出（连接关闭或 IO 错误），@p n 为已写出字节数，
+///    @p parts 原样归还所有缓冲区；
+///  - 发生关闭时，所有未完成请求的 `on_write_parts()` 都先于 `on_close()` 调用。
+///
+/// 单缓冲的 `Conn::write()` 仍然走 `ConnHandler::on_write()`，不会走这里。
+///
+/// @par 如何启用
+///  1. 让 `ConnHandler` 派生类同时继承 `WritePartsHandler`；
+///  2. 覆盖 `ConnHandler::write_parts_handler()` 返回 `this`；
+///  3. 调用 `Conn::write_parts()` / `Conn::try_write_parts()`。
+class NETMECH_API WritePartsHandler {
+public:
+    virtual ~WritePartsHandler() = default;
+
+    virtual void on_write_parts(std::error_code ec, WriteView bufs, std::size_t n) = 0;
 };
 
 // =============================================================================
@@ -161,6 +200,16 @@ public:
     /// 例：`enable_recv_keepalive(0ms, 10s, 3)` → 第 10s / 20s / 30s 各回调一次，
     /// 第 3 次之后断链；前两次共 20s 是处置窗口（发心跳、记日志、主动 close）。
     virtual void on_idle(const IdleInfo& info) { (void)info; }
+
+    /// 可选的散集写接收器。
+    ///
+    /// 默认返回空：该 handler 不接受 `write_parts()`，此时 `write_parts()` /
+    /// `try_write_parts()` 返回 `NetErrc::invalid_argument`（不回调、不占用配额）。
+    /// 若要使用散集写，请让本类同时继承 `WritePartsHandler` 并返回 `this`。
+    ///
+    /// @note 只能在连接建立后返回稳定指针；库会缓存“是否支持”这一事实，
+    ///       在 `on_open` 中即可调用 `write_parts()`。
+    virtual WritePartsHandler* write_parts_handler() noexcept { return nullptr; }
 };
 
 } // namespace netmech

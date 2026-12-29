@@ -31,6 +31,61 @@
   多 io 线程时连接落点会带来 ~19µs vs ~110µs 的噪声跳变，属调度/跨线程因素，
   不能据此比较两种写法（详见 `docs/coroutines.md`）。
 
+**散集写与可归因的写受理（供上层 RPC/帧协议迁移）**
+
+- `Conn::write_parts()` / `Conn::try_write_parts()`：把一组 `ConstBuf` 作为**一笔**
+  写请求提交；要么整体受理、要么整体不受理，整笔只回调一次。底层仍支持跨请求批量
+  提交（writev/WSASend），并允许把一笔大请求拆成多次系统调用；关闭时所有未完成
+  请求按 FIFO 归还全部缓冲区。
+- `WritePartsHandler` / `WriteView`（`iohandler.hpp`）：散集写的可选接收器。
+  让 handler 额外继承 `WritePartsHandler` 并在 `ConnHandler::write_parts_handler()`
+  返回 `this` 即可启用；单缓冲 `write()` 仍回调原有 `on_write()`。
+- `Conn::try_write()` / `Conn::try_write_parts()`：返回 `std::error_code`，显式区分
+  `invalid_argument` / `buffer_full` / `link_closed`。原有 `write()` 语义不变。
+- `Conn::write_queue_stats()`：返回 `WriteQueueStats`（当前排队请求/字节、历史峰值、
+  满队列拒绝次数）；峰值与拒绝数在连接生命周期内累计。
+- 常见小帧（头 + 少量消息块）的散集描述符内联保存（最多 4 段），不产生逐帧堆分配；
+  更多段自动落到 `std::vector`。
+- `Mechanism::write_parts()` / `try_write()` / `try_write_parts()`：按连接 id 的
+  同名入口。
+
+**Runtime 通用投递、定时与线程启动钩子**
+
+- `Runtime::post(io_index, job)`：把任务投递到指定 io 线程（按线程数取模），与连接
+  回调/定时共用同一个 `io_context`，异常吞掉。
+- `Runtime::after(io_index, delay, cb)` / `Runtime::every(io_index, interval, cb)`：
+  在指定 io 线程上执行一次性/周期定时，返回 `RuntimeTimer` 句柄。
+- `RuntimeTimer`：轻量可复制令牌，`cancel()` 任意线程可调、幂等；句柄不拥有定时器，
+  释放句柄不会取消；周期回调内可安全自取消。
+- `Runtime::Options::on_thread_start`：每条 io 线程启动前回调一次（可设置线程名/
+  线程局部标记）。`Runtime::is_io_thread()` 查询当前线程是否属于该运行时。
+
+**原生 socket 选项扩展点**
+
+- `include/netmech/socket_options.hpp`：`SocketRole`（listener / accepted /
+  connecting）与 `SocketOptionHook`（原生句柄 + 角色）。
+- `Mechanism::Config::socket_option_hook`：在 netmech 自身选项之后、bind/listen/connect
+  或交付之前调用；listener 失败让 `listen()` 返回错误，connecting 失败让 `connect()`
+  返回错误，accepted 失败触发 `Linkable::on_accept_failed()`。
+
+### 测试
+
+- 新增 `test_conn_parts.cpp`（散集写/混合 FIFO/跨 batch/关闭归还/非法参数/队列满与统计），
+  `test_runtime_sched.cpp`（线程钩子/post/after/every/取消/shutdown），
+  `test_socket_hook.cpp`（三角色调用与失败路径）。
+- 全量 `netmech_ut`：Windows（MSVC 2022 x64）静态构建 113 用例、共享构建 111 用例
+  全部通过；Linux（WSL GCC 15.2）113 用例 / 1275 断言全部通过。
+
+### 修复
+
+- `Mechanism::Config::send_queue_bytes` / `send_queue_count` 现在会真正下发到每条
+  `Conn`（此前 `Conn` 的限额恒为 0 = 不限，只有手工 `set_send_queue_limit()`
+  才生效）。默认 2 MiB / 256 笔的反压因此按文档生效；需要关闭默认限额时把两个
+  字段显式设为 0。
+- 关闭竞态下已受理、尚未出队的写请求会正确计入 `write_requests()`，并在错误
+  回调前归还配额，不再出现"请求已归还但队列快照仍算未完成"。
+
+---
 ## [0.91.0] - 2026-11-15
 
 ### 新增

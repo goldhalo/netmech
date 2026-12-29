@@ -80,6 +80,8 @@ std::string net_errc_message(int ev) noexcept
         return "TLS not supported (built without NETMECH_TLS, or not applicable)";
     case NetErrc::tls_truncated:
         return "TLS stream truncated (peer closed without close_notify)";
+    case NetErrc::not_enough_memory:
+        return "not enough memory for request metadata";
     }
     return "unknown net error";
 }
@@ -145,7 +147,7 @@ std::optional<NetErrc> from_boost_error_code(const std::error_code& ec) noexcept
     if (ec.category() == net_category()) {
         const int ev = ec.value();
         if (ev >= static_cast<int>(NetErrc::ok)
-            && ev <= static_cast<int>(NetErrc::tls_truncated)) {
+            && ev <= static_cast<int>(NetErrc::not_enough_memory)) {
             return static_cast<NetErrc>(ev);
         }
         return std::nullopt;
@@ -153,7 +155,7 @@ std::optional<NetErrc> from_boost_error_code(const std::error_code& ec) noexcept
     if (ec.category() == net_boost_category()) {
         const int ev = ec.value() - kNetErrcBase;
         if (ev >= static_cast<int>(NetErrc::ok)
-            && ev <= static_cast<int>(NetErrc::tls_truncated)) {
+            && ev <= static_cast<int>(NetErrc::not_enough_memory)) {
             return static_cast<NetErrc>(ev);
         }
         return std::nullopt;

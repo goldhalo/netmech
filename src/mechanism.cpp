@@ -334,6 +334,22 @@ struct Mechanism::Impl {
         }
     }
 
+    /// 调用调用方注入的原生 socket 选项钩子。
+    ///
+    /// @return 空 = 成功/未配置；非空 = 钩子失败（异常归一化为 invalid_argument）。
+    error_code_t apply_socket_hook(socket_t& sock, SocketRole role) const noexcept
+    {
+        if (!cfg.socket_option_hook) {
+            return error_code_t{};
+        }
+        try {
+            return cfg.socket_option_hook(
+                static_cast<std::uintptr_t>(sock.native_handle()), role);
+        } catch (...) {
+            return make_boost_error_code(NetErrc::invalid_argument);
+        }
+    }
+
     /// 在当前 io 线程上为一个已建立的传输创建 Conn 并登记。
     ///
     /// @param[in] tr     传输（明文或 TLS；移动，独占所有权）。
@@ -355,10 +371,6 @@ struct Mechanism::Impl {
         if (!maybe_id.has_value()) {
             return std::shared_ptr<Conn>();   // id 耗尽：宁可拒绝，绝不复用
         }
-        // socket 选项作用在**底层 TCP socket** 上：TLS 下就是 lowest_layer()，
-        // 语义与明文完全一致（握手前后都可以设置）。
-        apply_socket_options(tr->lowest_layer());
-
         // 取 io_context：传输的 executor 指向它。
         io_context_t& ioc = static_cast<io_context_t&>(tr->get_executor().context());
 
@@ -369,6 +381,9 @@ struct Mechanism::Impl {
             std::move(user_ctx));
         state->linkable = std::move(lb);
         state->linger_zero = cfg.linger_zero;   // 关闭方式随运行时配置
+        // 发送队列的默认上限来自 Config；此前漏了这一步，导致 Conn 的限额
+        // 只有手工 set_send_queue_limit() 才生效（默认实际是“不限”）。
+        state->set_send_limit(cfg.send_queue_bytes, cfg.send_queue_count);
         state->handshake_timeout_ms = handshake_timeout_ms;
 
         // ★ Impl 自身**不再需要**弱自引用：它已继承 enable_shared_from_this，
@@ -445,6 +460,8 @@ struct Mechanism::Impl {
         }
 
         state->handler = h;
+        state->scatter_write_supported.store(
+            h->write_parts_handler() != nullptr, std::memory_order_release);
         state->handler_inited = false;
         state->link_established = true;
 
@@ -768,6 +785,29 @@ std::error_code Mechanism::listen_impl(const Address& addr,
             use_lb = impl->resolve_linkable(lb);
         }
 
+        // socket 选项作用在**底层 TCP socket** 上。这里先应用 netmech 自己的
+        // 选项，再调用调用方的扩展钩子；两者都必须在接收入业务前完成。
+        impl->apply_socket_options(sock);
+        {
+            const error_code_t hook_ec =
+                impl->apply_socket_hook(sock, SocketRole::accepted);
+            if (hook_ec) {
+                // 与 TLS 协商失败同一语义：没有 Conn、没有 on_accept；通知
+                // Linkable 前先关闭该 socket：Linkable::on_accept_failed 的契约是
+                // “连接已被库关闭，无需调用方清理”。Acceptor 收到 false 后再次
+                // close 是幂等的。
+                close_socket_noexcept(sock);
+                std::shared_ptr<Linkable> failed_lb = use_lb.lock();
+                if (failed_lb) {
+                    const Address remote_addr = detail::from_asio_endpoint(remote);
+                    invoke_void([failed_lb, remote_addr, hook_ec]() {
+                        failed_lb->on_accept_failed(remote_addr, hook_ec);
+                    });
+                }
+                return false;
+            }
+        }
+
         // 把裸 socket 包成传输：明文 or TLS（v0.91）。TLS 的握手不在这里做，
         // 而是由 Conn 在它自己的 io 线程上做（带超时与并发配额）。
         TransportPtr tr = wrap_socket(std::move(sock), tls_ctx);
@@ -790,7 +830,8 @@ std::error_code Mechanism::listen_impl(const Address& addr,
 
     std::shared_ptr<Acceptor> acc;
     try {
-        acc = std::make_shared<Acceptor>(*pool, deliver, m_impl->cfg.tcp_nodelay);
+        acc = std::make_shared<Acceptor>(*pool, deliver, m_impl->cfg.tcp_nodelay,
+                                         m_impl->cfg.socket_option_hook);
     } catch (...) {
         std::lock_guard<std::mutex> lock(m_impl->listeners_mutex);
         m_impl->listeners.erase(key);
@@ -1164,6 +1205,15 @@ std::error_code Mechanism::connect_impl(const Address& remote_addr,
         return ec;
     }
     m_impl->apply_socket_options(op->sock);
+    {
+        const error_code_t hook_ec =
+            m_impl->apply_socket_hook(op->sock, SocketRole::connecting);
+        if (hook_ec) {
+            close_socket_noexcept(op->sock);
+            erase_pending_connect(m_impl, key);
+            return hook_ec;
+        }
+    }
 
     if (!local.address().is_unspecified() || local.port() != 0) {
         op->sock.bind(local, ec);
@@ -1317,6 +1367,61 @@ bool Mechanism::write(std::uint64_t conn_id, ConstBuf buf)
         ep = it->second.ep;               // 强引用：后续 write 期间对象不会析构
     }
     return ep->write(std::move(buf));
+}
+
+bool Mechanism::write_parts(std::uint64_t conn_id,
+                            const ConstBuf* parts,
+                            std::size_t count)
+{
+    if (!m_impl) {
+        return false;
+    }
+    std::shared_ptr<Conn> ep;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->endpoints_mutex);
+        const auto it = m_impl->endpoints.find(conn_id);
+        if (it == m_impl->endpoints.end()) {
+            return false;
+        }
+        ep = it->second.ep;
+    }
+    return ep->write_parts(parts, count);
+}
+
+std::error_code Mechanism::try_write(std::uint64_t conn_id, ConstBuf buf)
+{
+    if (!m_impl) {
+        return make_boost_error_code(NetErrc::not_initialized);
+    }
+    std::shared_ptr<Conn> ep;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->endpoints_mutex);
+        const auto it = m_impl->endpoints.find(conn_id);
+        if (it == m_impl->endpoints.end()) {
+            return make_boost_error_code(NetErrc::not_connected);
+        }
+        ep = it->second.ep;
+    }
+    return ep->try_write(std::move(buf));
+}
+
+std::error_code Mechanism::try_write_parts(std::uint64_t conn_id,
+                                           const ConstBuf* parts,
+                                           std::size_t count)
+{
+    if (!m_impl) {
+        return make_boost_error_code(NetErrc::not_initialized);
+    }
+    std::shared_ptr<Conn> ep;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->endpoints_mutex);
+        const auto it = m_impl->endpoints.find(conn_id);
+        if (it == m_impl->endpoints.end()) {
+            return make_boost_error_code(NetErrc::not_connected);
+        }
+        ep = it->second.ep;
+    }
+    return ep->try_write_parts(parts, count);
 }
 
 bool Mechanism::close(std::uint64_t conn_id) noexcept

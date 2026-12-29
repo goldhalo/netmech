@@ -35,6 +35,8 @@
 
 #include "netmech_srcpch.hpp"
 
+#include "netmech/socket_options.hpp"
+
 #include "io_pool.hpp"
 
 #include <atomic>
@@ -68,7 +70,10 @@ public:
     /// @param[in] tcp_nodelay 新建的 socket 是否设 TCP_NODELAY。
     ///            这个值来自 `Config::tcp_nodelay` —— 以前 accept 侧**无条件**
     ///            开 NODELAY，用户配 false 想启用 Nagle 在服务端完全无效。
-    Acceptor(IoPool& pool, DeliverFn deliver, bool tcp_nodelay = true);
+    Acceptor(IoPool& pool,
+             DeliverFn deliver,
+             bool tcp_nodelay = true,
+             SocketOptionHook socket_option_hook = {});
 
     ~Acceptor();
 
@@ -121,6 +126,12 @@ private:
     /// 配置新接受的 socket 选项。
     void configure_socket(socket_t& sock) noexcept;
 
+    /// 应用调用方注入的 socket 选项钩子（listener 角色）。
+    ///
+    /// @return 空 = 成功或未配置钩子；非空 = 钩子返回的错误（异常归一化为
+    ///         invalid_argument）。调用方负责关闭 acceptor / 走退避。
+    error_code_t apply_socket_option_hook(asio::ip::tcp::acceptor& acc) noexcept;
+
 private:
 
     // ★ 成员顺序即初始化顺序；**析构顺序相反**。这里的顺序是刻意安排的：
@@ -142,6 +153,7 @@ private:
     socket_t                                              pending_socket_;   ///< 在途 accept 槽位
     DeliverFn                                             deliver_;
     const bool                                            tcp_nodelay_;
+    SocketOptionHook                                      socket_option_hook_;
 
     mutable std::mutex                                  mutex_;
     endpoint_t                                          local_;            ///< 期望绑定的地址

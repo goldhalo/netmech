@@ -51,10 +51,12 @@
 #include "registry.hpp"
 
 #include <atomic>
+#include <array>
 #include <optional>
 #include <functional>
 #include <memory>
 #include <deque>
+#include <vector>
 #include <mutex>
 #include <chrono>
 #include <cstddef>
@@ -94,11 +96,23 @@ struct ReadQueue {
 struct WriteQueue {
     /// 一次写请求。
     struct Request {
-        ConstBuf     buf;                 ///< 调用方缓冲视图（含可选 owner）
+        /// 前几个缓冲段内联保存，避免常见小帧（头 + 少数消息块）每帧堆分配。
+        static constexpr std::size_t kInlineParts = 4;
+
+        ConstBuf     buf;                 ///< 单缓冲路径（scatter == false 时有效）
+        std::array<ConstBuf, kInlineParts> inline_parts{}; ///< 散集：<=4 段时使用
+        std::unique_ptr<std::vector<ConstBuf>> heap_parts;  ///< 散集：>4 段时使用
+        std::size_t  part_count = 0;      ///< 散集段数（含零长度段）
         std::size_t  bytes = 0;           ///< 入队时快照的字节数
+        bool         scatter = false;     ///< true = 走 on_write_parts
         /// 已交付内核的字节数。批量提交时一次系统调用可能只写出前面几笔，
         /// 下一轮从 `sent` 处续传（不会重发已写出的部分）。
         std::size_t  sent  = 0;
+
+        [[nodiscard]] const ConstBuf* parts_data() const noexcept
+        {
+            return heap_parts ? heap_parts->data() : inline_parts.data();
+        }
     };
 
     /// 等待发送（含正在飞行的队首）。
@@ -107,12 +121,6 @@ struct WriteQueue {
     /// 在途标记：显式状态机。旧实现用 `newSize==1` 表示"我该发起 IO"，
     /// 该判据在锁外被消费 → 丢唤醒/双飞行。新实现只在该连接的 io 线程内读写本标记。
     bool in_flight = false;
-
-    /// 本批**实际提交给内核**的请求笔数（≤ kMaxWriteBatch）。
-    ///
-    /// 批量提交时一次 async_write 只回调一次，但我们必须"发了几笔就回调几次"，
-    /// 所以要把这一批的笔数记下来，完成时按字节数逐笔归因。
-    std::size_t in_flight_count = 0;
 
     void push(Request req) { pending.push_back(std::move(req)); }
 
@@ -242,8 +250,15 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
 
     // ---- 公共门面调用（任意线程）----
 
-    /// 受理一次写：配额预检 + 追加投递。返回 false = 未受理（不回调）。
-    bool accept_write(ConstBuf buf);
+    /// 受理一次单缓冲写：配额预检 + 追加投递。
+    /// 返回空 error_code = 已受理；否则为明确原因（不回调）。
+    std::error_code accept_write(ConstBuf buf);
+
+    /// 受理一次散集写：参数校验 + handler 能力检查 + 配额预检 + 追加投递。
+    std::error_code accept_write_parts(const ConstBuf* parts, std::size_t count);
+
+    /// 写请求统一入口：检查关闭状态、校验配额、按 FIFO 投递到 io 线程。
+    std::error_code enqueue_write_request(WriteQueue::Request&& req);
 
     /// 受理一次读：登记在途 + 投递。返回 false = 未受理（不回调）。
     bool accept_read(Buf buf, ReadMode mode);
@@ -261,6 +276,12 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
     /// 设置发送配额（任意线程，立即对后续 accept_write 生效）。
     void set_send_limit(std::size_t bytes, std::size_t count) noexcept;
 
+    /// 发送队列快照（任意线程）。
+    [[nodiscard]] WriteQueueStats write_queue_stats() const noexcept;
+
+    /// 释放一笔请求占用的配额（clamp 到 0；可重复调用）。
+    void release_send_quota(std::size_t bytes) noexcept;
+
     /// 释放全部配额预留（关闭时）。
     void release_all_quota() noexcept;
 
@@ -269,9 +290,15 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
     /// 读/写完成的统一派发入口（含"已关闭"分支），内部调 handler 的虚函数。
     void notify_read(const error_code_t& ec, const Buf& buf, std::size_t n) noexcept;
     void notify_write(const error_code_t& ec, const ConstBuf& buf, std::size_t n) noexcept;
+    /// 按请求类型分派到 on_write / on_write_parts。
+    void notify_write_request(const error_code_t& ec, const WriteQueue::Request& req,
+                              std::size_t n) noexcept;
+    void notify_write_parts(const error_code_t& ec, const WriteQueue::Request& req,
+                            std::size_t n) noexcept;
     void notify_idle(const IdleInfo& info) noexcept;
 
-    void do_accept_write(ConstBuf buf, std::size_t bytes);
+    /// 在 io 线程上真正把请求放入队列并启动发送。
+    void do_accept_write(WriteQueue::Request req);
     void pump_write();
     void handle_write_done(const error_code_t& ec, std::size_t n);
 
@@ -448,6 +475,12 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
     std::size_t                    limit_count = 0;    ///< 0 = 不限个数
     std::size_t                    reserved_bytes = 0; ///< 已受理未完成字节
     std::size_t                    reserved_count = 0; ///< 已受理未完成请求数
+    std::uint64_t                  peak_reserved_requests = 0;
+    std::uint64_t                  peak_reserved_bytes = 0;
+    std::uint64_t                  queue_full_rejections = 0;
+
+    /// handler 是否提供 WritePartsHandler（只增不减；在 handler 安装时写入）。
+    std::atomic<bool>              scatter_write_supported{false};
 
     // ---- 握手（仅 TLS；明文下 handshake_active 恒为 false）----
     //

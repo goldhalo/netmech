@@ -75,13 +75,56 @@
 
 #include "netmech/export.hpp"
 
+#include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <system_error>
 
 namespace netmech {
 
 class IoPool;   ///< 内部类型（src/io_pool.hpp），公共 API 不会用到
+
+/// Runtime 托管的定时器句柄。
+///
+/// @par 句柄语义
+///  - 句柄是**轻量可复制的令牌**，多份句柄指向同一个定时器；
+///  - **不拥有定时器**：释放句柄不会取消定时器，已受理的定时仍会触发；
+///    需要停止时请显式调用 `cancel()`；
+///  - 定时器在 `Runtime::after()` / `Runtime::every()` 指定的 io 线程上回调。
+///
+/// @par 线程安全
+///  - `cancel()` / `running()` 可从任意线程调用；
+///  - `cancel()` 是**尽力而为**的：若回调已经开始执行或已排入队列，可能仍会
+///    再执行一次；对周期定时器请在回调内再次检查业务停止标志；
+///  - `Runtime` 关闭后尚未执行的定时器不会再触发。
+/// @note 该对象不延长 `Runtime` 的寿命；`Runtime::shutdown()` 之后它的状态
+///       只会变成已停止，析构始终安全。
+class NETMECH_API RuntimeTimer {
+public:
+    RuntimeTimer() noexcept = default;
+    RuntimeTimer(const RuntimeTimer&) noexcept = default;
+    RuntimeTimer& operator=(const RuntimeTimer&) noexcept = default;
+    ~RuntimeTimer();
+
+    /// 取消定时器（幂等、线程安全）。已经开始的回调不受影响。
+    void cancel() noexcept;
+
+    /// 是否仍处于活动状态（尚未取消且尚未触发完成）。
+    ///
+    /// @note 这是快照：返回 true 后定时器可能立刻触发或被取消。
+    [[nodiscard]] bool running() const noexcept;
+
+    /// `running()` 的布尔快捷方式。
+    [[nodiscard]] explicit operator bool() const noexcept { return running(); }
+
+private:
+    struct Impl;
+    friend class Runtime;
+    explicit RuntimeTimer(std::shared_ptr<Impl> impl) noexcept;
+
+    std::shared_ptr<Impl> m_impl;
+};
 
 /// 独立的 io 运行时：N 个 io_context，每个绑定 1 条线程。
 ///
@@ -101,6 +144,15 @@ public:
         /// io 线程数。0 表示 `max(1, hardware_concurrency())`。
         /// 创建后不可更改（见文件头说明）。
         std::size_t io_threads = 0;
+
+        /// 每条 io 线程在进入 `run()` 之前调用一次。
+        ///
+        /// @param[in] index 线程序号，范围 [0, io_threads())。
+        ///
+        /// 用途：设置线程名、线程局部标记（例如宿主协议栈的"这是 io 线程"
+        /// 守卫）。回调在新建的 io 线程上执行；抛出的异常会被吞掉，不会影响
+        /// 线程继续运行。
+        std::function<void(std::size_t)> on_thread_start;
     };
 
     /// 析构：等价于调用一次 `shutdown()`（幂等）。
@@ -143,6 +195,50 @@ public:
     ///       再被执行；新的 `listen()` / `connect()` 返回 `not_initialized`。
     /// @warning 会阻塞直到线程退出；不要在 io 回调里调用。
     void shutdown() noexcept;
+
+    // -------------------------------------------------------------------------
+    // 通用投递 / 定时（供上层协议栈使用）
+    // -------------------------------------------------------------------------
+
+    /// 把一个任务投递到指定 io 线程执行。
+    ///
+    /// @param[in] io_index 目标线程序号；按 `io_index % io_threads()` 取模。
+    /// @param[in] job      任务。空任务、运行时已停止时返回 false（不会受理）。
+    /// @return true = 已排入目标 io_context；false = 未受理。
+    ///
+    /// @par 顺序
+    ///  - 同一线程连续 post 的任务按 post 顺序执行；
+    ///  - 与连接回调、定时回调共用该 io_context，因此天然串行；
+    ///  - 任务抛出的异常会被吞掉，不影响 io 线程。
+    /// @warning 与 `shutdown()` 并发时，返回 true 的任务仍可能因队列被清空而
+    ///          不执行；需要"必达"的收尾逻辑请由调用方在 shutdown 前等待。
+    [[nodiscard]] bool post(std::size_t io_index, std::function<void()> job) noexcept;
+
+    /// 在指定 io 线程上安排一次性定时器。
+    ///
+    /// @param[in] io_index 目标线程序号（取模）。
+    /// @param[in] delay    延迟，必须 > 0。
+    /// @param[in] cb       到期回调（在目标 io 线程执行；异常被吞掉）。
+    /// @return 定时器句柄。参数非法或运行时已停止时返回**无效句柄**
+    ///         （`running() == false`）。
+    /// @note 不受 `RuntimeTimer` 句柄生命周期影响：释放句柄不会取消。
+    [[nodiscard]] RuntimeTimer after(std::size_t io_index,
+                                     std::chrono::milliseconds delay,
+                                     std::function<void()> cb) noexcept;
+
+    /// 在指定 io 线程上安排周期定时器。
+    ///
+    /// @param[in] interval 周期，必须 > 0；下一拍按"上一拍计划时刻 + interval"
+    ///                     排布，不累积漂移；落后时从当前时刻重排、不追帧。
+    /// @param[in] cb       每拍回调（在目标 io 线程执行；异常被吞掉）。
+    /// @return 定时器句柄；无效时 `running() == false`。
+    /// @note 周期定时器会一直触发，直到调用 `cancel()`。释放句柄**不会**取消。
+    [[nodiscard]] RuntimeTimer every(std::size_t io_index,
+                                     std::chrono::milliseconds interval,
+                                     std::function<void()> cb) noexcept;
+
+    /// 当前线程是否属于本运行时（任一条 io 线程）。
+    [[nodiscard]] bool is_io_thread() const noexcept;
 
     /// 内部实现（IoPool 封装）。公共 API 不应直接使用。
     struct Impl;

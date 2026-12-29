@@ -16,11 +16,14 @@
 
 #include "io_pool.hpp"
 #include "runtime_internal.hpp"
+#include "timer.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <thread>
 #include <memory>
 #include <system_error>
@@ -38,6 +41,118 @@ struct Runtime::Impl {
     /// 池指针由 Runtime 负责创建；**Runtime 析构时不删**（见文件头：
     /// io_context 与进程同寿，池对象随进程回收）。
     IoPool* pool = nullptr;
+};
+
+// =============================================================================
+//  RuntimeTimer::Impl
+// =============================================================================
+
+struct RuntimeTimer::Impl : public std::enable_shared_from_this<RuntimeTimer::Impl> {
+    Impl(IoPool* p, std::size_t idx, bool periodic_in) noexcept
+        : pool(p), index(idx), periodic(periodic_in)
+    {
+    }
+
+    /// 安排底层 Timer。只在目标 io 线程执行（由 Runtime::after/every 投递）。
+    void arm(std::chrono::milliseconds delay, std::function<void()> cb)
+    {
+        auto self = shared_from_this();
+        const bool accepted = pool->post(
+            index,
+            [self, delay, cb = std::move(cb)]() mutable {
+                if (!self->active.load(std::memory_order_acquire)) {
+                    return;
+                }
+
+                // 回调必须自持 Impl：即使调用方已丢弃 RuntimeTimer 句柄，
+                // 定时器仍应（按契约）继续有效，直到触发或显式 cancel。
+                auto on_timer = [self, cb = std::move(cb)]() mutable {
+                    if (!self->active.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (!self->periodic) {
+                        self->active.store(false, std::memory_order_release);
+                    }
+                    try {
+                        if (cb) {
+                            cb();
+                        }
+                    } catch (...) {
+                        // 回调契约：不得抛出；这里兜底，异常不穿出 io 线程。
+                    }
+                    if (!self->periodic) {
+                        // 断开 Impl -> Timer -> callback -> Impl 的环，让一次性
+                        // 定时器在完成回调后立即释放。
+                        self->timer.reset();
+                    }
+                };
+
+                try {
+                    std::error_code ec;
+                    io_context_t& io = self->pool->context_at(self->index);
+                    std::shared_ptr<Timer> t;
+                    if (self->periodic) {
+                        t = Timer::every(io, delay, std::weak_ptr<void>{},
+                                         std::move(on_timer), ec);
+                    } else {
+                        t = Timer::after(io, delay, std::weak_ptr<void>{},
+                                         std::move(on_timer), ec);
+                    }
+                    if (!t) {
+                        self->active.store(false, std::memory_order_release);
+                        return;
+                    }
+                    self->timer = std::move(t);
+                } catch (...) {
+                    self->active.store(false, std::memory_order_release);
+                }
+            });
+        if (!accepted) {
+            active.store(false, std::memory_order_release);
+        }
+    }
+
+    /// 在目标 io 线程上摘掉底层 Timer（由 cancel 投递或回调内直调）。
+    void cancel_on_io() noexcept
+    {
+        active.store(false, std::memory_order_release);
+        if (timer) {
+            timer->cancel();
+            timer.reset();
+        }
+    }
+
+    /// 任意线程可调；已触发/已取消时幂等。
+    void cancel() noexcept
+    {
+        if (!active.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (!pool) {
+            return;
+        }
+        io_context_t& io = pool->context_at(index);
+        if (io.get_executor().running_in_this_thread()) {
+            // 在定时回调内部取消（例如周期定时器自己停自己）：直接撤底层
+            // Timer，避免再排下一拍。
+            cancel_on_io();
+            return;
+        }
+        try {
+            auto self = shared_from_this();
+            (void)pool->post(index, [self]() mutable { self->cancel_on_io(); });
+        } catch (...) {
+            // cancel 是 noexcept 公共接口：投递失败（极少数内存不足）只能放弃
+            // 异步撤销；active 已置 false，回调即使晚到也不会再执行。
+        }
+    }
+
+    IoPool*                    pool = nullptr;
+    std::size_t                index = 0;
+    bool                       periodic = false;
+    std::atomic<bool>          active{true};
+    /// 仅在目标 io 线程上访问。指向底层 Timer 悬空保护由回调自持 + reset 保证。
+    std::shared_ptr<Timer>     timer;
 };
 
 // =============================================================================
@@ -71,7 +186,7 @@ std::shared_ptr<Runtime> Runtime::create(const Options& opts,
 
     IoPool* pool = nullptr;
     try {
-        pool = new IoPool(threads);
+        pool = new IoPool(threads, opts.on_thread_start);
     } catch (const std::exception&) {
         ec = make_boost_error_code(NetErrc::not_initialized);
         return nullptr;
@@ -134,6 +249,81 @@ void Runtime::shutdown() noexcept
     }
     m_impl->pool->stop_all();
     m_impl->pool->join_threads();
+}
+
+bool Runtime::post(std::size_t io_index, std::function<void()> job) noexcept
+{
+    if (!m_impl || !m_impl->pool) {
+        return false;
+    }
+    return m_impl->pool->post(io_index, std::move(job));
+}
+
+RuntimeTimer Runtime::after(std::size_t io_index,
+                            std::chrono::milliseconds delay,
+                            std::function<void()> cb) noexcept
+{
+    if (!m_impl || !m_impl->pool || !m_impl->pool->running() ||
+        delay.count() <= 0 || !cb) {
+        return RuntimeTimer{};
+    }
+    try {
+        const std::size_t count = m_impl->pool->size();
+        const std::size_t idx = (count == 0) ? 0 : (io_index % count);
+        std::shared_ptr<RuntimeTimer::Impl> impl =
+            std::make_shared<RuntimeTimer::Impl>(m_impl->pool, idx, false);
+        impl->arm(delay, std::move(cb));
+        return RuntimeTimer(std::move(impl));
+    } catch (...) {
+        return RuntimeTimer{};
+    }
+}
+
+RuntimeTimer Runtime::every(std::size_t io_index,
+                            std::chrono::milliseconds interval,
+                            std::function<void()> cb) noexcept
+{
+    if (!m_impl || !m_impl->pool || !m_impl->pool->running() ||
+        interval.count() <= 0 || !cb) {
+        return RuntimeTimer{};
+    }
+    try {
+        const std::size_t count = m_impl->pool->size();
+        const std::size_t idx = (count == 0) ? 0 : (io_index % count);
+        std::shared_ptr<RuntimeTimer::Impl> impl =
+            std::make_shared<RuntimeTimer::Impl>(m_impl->pool, idx, true);
+        impl->arm(interval, std::move(cb));
+        return RuntimeTimer(std::move(impl));
+    } catch (...) {
+        return RuntimeTimer{};
+    }
+}
+
+bool Runtime::is_io_thread() const noexcept
+{
+    return m_impl != nullptr && m_impl->pool != nullptr &&
+           m_impl->pool->is_io_thread();
+}
+
+RuntimeTimer::RuntimeTimer(std::shared_ptr<Impl> impl) noexcept
+    : m_impl(std::move(impl))
+{
+}
+
+RuntimeTimer::~RuntimeTimer() = default;
+
+void RuntimeTimer::cancel() noexcept
+{
+    if (m_impl) {
+        m_impl->cancel();
+    }
+}
+
+bool RuntimeTimer::running() const noexcept
+{
+    return m_impl && m_impl->pool != nullptr &&
+           m_impl->pool->running() &&
+           m_impl->active.load(std::memory_order_acquire);
 }
 
 // =============================================================================

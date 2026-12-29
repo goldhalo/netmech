@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -161,16 +162,73 @@ void Conn::Impl::post(std::function<void()> fn)
 // 写：受理 / 排队 / 泵 / 完成
 // =============================================================================
 
-bool Conn::Impl::accept_write(ConstBuf buf)
+std::error_code Conn::Impl::accept_write(ConstBuf buf)
 {
     if (buf.data == nullptr || buf.size == 0) {
-        return false;                              // invalid_argument
-    }
-    if (closing.load(std::memory_order_acquire)) {
-        return false;                              // link_closed / not_connected
+        return make_boost_error_code(NetErrc::invalid_argument);
     }
 
-    const std::size_t bytes = buf.size;
+    WriteQueue::Request req;
+    req.buf   = std::move(buf);
+    req.bytes = req.buf.size;
+    return enqueue_write_request(std::move(req));
+}
+
+std::error_code Conn::Impl::accept_write_parts(const ConstBuf* parts, std::size_t count)
+{
+    if (parts == nullptr || count == 0) {
+        return make_boost_error_code(NetErrc::invalid_argument);
+    }
+    if (!scatter_write_supported.load(std::memory_order_acquire)) {
+        // 没有安装 WritePartsHandler：调用方用错了 API，明确拒绝而不是受理后
+        // 让回调无处可去。
+        return make_boost_error_code(NetErrc::invalid_argument);
+    }
+
+    // 先在调用线程完成全部校验与拷贝，再进入配额/投递临界区。这样可以保证
+    // "返回 true / 空 error_code" 时请求对象已经完整、不再依赖调用方内存。
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const ConstBuf& part = parts[i];
+        if (part.size > 0 && part.data == nullptr) {
+            return make_boost_error_code(NetErrc::invalid_argument);
+        }
+        if (part.size > (std::numeric_limits<std::size_t>::max)() - total) {
+            return make_boost_error_code(NetErrc::invalid_argument);
+        }
+        total += part.size;
+    }
+    if (total == 0) {
+        return make_boost_error_code(NetErrc::invalid_argument);
+    }
+
+    WriteQueue::Request req;
+    try {
+        if (count <= WriteQueue::Request::kInlineParts) {
+            for (std::size_t i = 0; i < count; ++i) {
+                req.inline_parts[i] = parts[i];
+            }
+        } else {
+            req.heap_parts = std::make_unique<std::vector<ConstBuf>>();
+            req.heap_parts->assign(parts, parts + count);
+        }
+    } catch (...) {
+        // 拷贝描述符失败：未受理、未占用配额；按通用内存不足返回。
+        return make_boost_error_code(NetErrc::not_enough_memory);
+    }
+    req.part_count = count;
+    req.bytes      = total;
+    req.scatter    = true;
+    return enqueue_write_request(std::move(req));
+}
+
+std::error_code Conn::Impl::enqueue_write_request(WriteQueue::Request&& req)
+{
+    const std::size_t bytes = req.bytes;
+
+    if (closing.load(std::memory_order_acquire)) {
+        return make_boost_error_code(NetErrc::link_closed);
+    }
 
     // 关键临界区：配额预留与"投递到 io_context 的排队顺序"在**同一把锁**内完成。
     // 这样并发调用者之间的 FIFO 顺序被确定，且 `write()` 能同步返回准确结果。
@@ -179,14 +237,19 @@ bool Conn::Impl::accept_write(ConstBuf buf)
     // 锁内复查 closing：close 会把 closed 置位后再加本锁清账，因此这里看到
     // false 就意味着 close 还没开始清账，本次受理有效。
     if (closing.load(std::memory_order_acquire)) {
-        return false;
+        return make_boost_error_code(NetErrc::link_closed);
     }
-    if (limit_bytes != 0 && reserved_bytes + bytes > limit_bytes) {
-        return false;                              // buffer_full：**不断链**
+
+    const bool over_bytes = (limit_bytes != 0) &&
+                            (reserved_bytes > limit_bytes ||
+                             bytes > limit_bytes - reserved_bytes);
+    const bool over_count = (limit_count != 0) &&
+                            (reserved_count >= limit_count);
+    if (over_bytes || over_count) {
+        ++queue_full_rejections;   // 只统计"因队列上限"，关闭/非法参数不计
+        return make_boost_error_code(NetErrc::buffer_full);   // **不断链**
     }
-    if (limit_count != 0 && reserved_count + 1 > limit_count) {
-        return false;                              // buffer_full：**不断链**
-    }
+
     reserved_bytes += bytes;
     ++reserved_count;
 
@@ -197,33 +260,43 @@ bool Conn::Impl::accept_write(ConstBuf buf)
         if (!state) {
             reserved_bytes -= bytes;
             --reserved_count;
-            return false;
+            return make_boost_error_code(NetErrc::link_closed);
         }
-        // buf 按值捕获：owner 的引用计数 +1，库因此持有这块内存直到完成回调。
+        // req 按值移动：其中的 owner 引用计数 +1，库因此持有这些内存直到
+        // 完成回调；单缓冲路径同样不再需要裸指针。
         asio::post(transport->get_executor(),
-                   [impl = std::move(state), buf, bytes]() mutable {
-                       impl->do_accept_write(std::move(buf), bytes);
+                   [impl = std::move(state), req = std::move(req)]() mutable {
+                       impl->do_accept_write(std::move(req));
                    });
+        // 峰值只在请求**真正受理**（投递成功）后记录：投递抛异常时配额会回滚，
+        // 不应把一次失败尝试算进历史峰值。持有 quota_mutex，其他写者看不到中间态。
+        if (static_cast<std::uint64_t>(reserved_count) > peak_reserved_requests) {
+            peak_reserved_requests = static_cast<std::uint64_t>(reserved_count);
+        }
+        if (static_cast<std::uint64_t>(reserved_bytes) > peak_reserved_bytes) {
+            peak_reserved_bytes = static_cast<std::uint64_t>(reserved_bytes);
+        }
     } catch (...) {
         // 投递失败（io_context 已停止）：回滚配额，按未受理返回。
         reserved_bytes -= bytes;
         --reserved_count;
-        return false;
+        return make_boost_error_code(NetErrc::link_closed);
     }
-    return true;
+    return error_code_t{};
 }
 
-void Conn::Impl::do_accept_write(ConstBuf buf, std::size_t bytes)
+void Conn::Impl::do_accept_write(WriteQueue::Request req)
 {
     if (closing.load(std::memory_order_acquire)) {
-        // 受理后、执行前被 close：仍须恰好一次通知（[V3]）。
-        notify_write(normalize_close_error(close_reason), buf, std::size_t{0});
+        // 受理后、执行前被 close：仍须恰好一次通知（[V3]）。这笔请求已受理、
+        // 会收到一次完成回调，因此也计入 write_requests；并先归还它占的配额，
+        // 让回调里看到的队列快照不再把它算作“未完成”。
+        write_requests.fetch_add(1, std::memory_order_relaxed);
+        release_send_quota(req.bytes);
+        notify_write_request(normalize_close_error(close_reason), req, std::size_t{0});
         return;
     }
 
-    WriteQueue::Request req;
-    req.buf   = std::move(buf);
-    req.bytes = bytes;
     writes.push(std::move(req));
     write_requests.fetch_add(1, std::memory_order_relaxed);
     pump_write();
@@ -245,10 +318,15 @@ void Conn::Impl::pump_write()
     // 为什么值得这么做：小包高频场景下，每笔一次系统调用的开销（~2–5 μs）
     // 会直接吃掉吞吐。合并成一次 writev/WSASend 后，系统调用次数降一个量级。
     //
-    // 截断规则：最多 kMaxWriteBatch 笔、且累计不超过 kMaxWriteBatchBytes。
-    // 后者的作用是限制单次提交的数据量，避免队首几笔特别大时形成长尾延迟。
+    // 截断规则：最多 kMaxWriteBatch 个**缓冲段**、且累计不超过
+    // kMaxWriteBatchBytes（队首第一笔除外）。后者的作用是限制单次提交的数据量，
+    // 避免队首几笔特别大时形成长尾延迟。
+    //
+    // 散集写的一笔可能包含多个缓冲段：一段写完不代表这一笔完成；只有整笔的
+    // 全部字节都交付内核后才出队并回调一次。因此本函数按"段"切批、按"请求"
+    // 归因，两者不能混为一谈。
     std::array<asio::const_buffer, kMaxWriteBatch> bufs{};
-    std::size_t count = 0;
+    std::size_t count = 0;      ///< 已装入的缓冲段数
     std::size_t total = 0;
 
     for (const auto& req : writes.pending) {
@@ -262,16 +340,46 @@ void Conn::Impl::pump_write()
         if (count > 0 && total + left > kMaxWriteBatchBytes) {
             break;
         }
-        bufs[count++] = asio::const_buffer(
-            static_cast<const std::uint8_t*>(req.buf.data) + req.sent, left);
-        total += left;
+        if (!req.scatter) {
+            bufs[count++] = asio::const_buffer(
+                static_cast<const std::uint8_t*>(req.buf.data) + req.sent, left);
+            total += left;
+            continue;
+        }
+
+        // 散集请求：从 sent 指向的逻辑偏移开始，逐个 part 装入剩余部分。
+        std::size_t skip = req.sent;
+        bool truncated = false;
+        const ConstBuf* const parts = req.parts_data();
+        for (std::size_t i = 0; i < req.part_count; ++i) {
+            const ConstBuf& part = parts[i];
+            if (skip >= part.size) {
+                skip -= part.size;
+                continue;
+            }
+            const std::size_t offset = skip;
+            skip = 0;
+            const std::size_t segment = part.size - offset;
+            if (segment == 0) {
+                continue;
+            }
+            if (count == kMaxWriteBatch) {
+                truncated = true;   // 这一段没装下：本请求只提交了前缀
+                break;
+            }
+            bufs[count++] = asio::const_buffer(
+                static_cast<const std::uint8_t*>(part.data) + offset, segment);
+            total += segment;
+        }
+        if (truncated) {
+            break;                  // 当前请求未装完，后续请求不能再插到它前面
+        }
     }
     if (count == 0) {
         return;
     }
 
     writes.in_flight = true;
-    writes.in_flight_count = count;
     write_batches.fetch_add(1, std::memory_order_relaxed);
 
     try {
@@ -279,7 +387,6 @@ void Conn::Impl::pump_write()
         std::shared_ptr<Conn::Impl> self = self_ref();
         if (!self) {
             writes.in_flight = false;
-            writes.in_flight_count = 0;
             return;
         }
         // ★ 这里必须把 `bufs` **当成 buffer sequence** 传进去，
@@ -308,8 +415,6 @@ void Conn::Impl::handle_write_done(const error_code_t& ec, std::size_t n)
         return;   // 防御：状态不一致时直接忽略
     }
     writes.in_flight = false;
-    const std::size_t batch = writes.in_flight_count;
-    writes.in_flight_count = 0;
 
     // ---- 按字节数逐笔归因 ----
     //
@@ -321,10 +426,9 @@ void Conn::Impl::handle_write_done(const error_code_t& ec, std::size_t n)
     // 归因必须是"逐笔"的：契约要求发了几笔就回调几次，不能合并成一次回调 ——
     // 否则调用方无法知道哪块缓冲可以释放。
     std::vector<WriteQueue::Request> finished;
-    finished.reserve(batch);
 
     std::size_t remaining = n;
-    while (!writes.pending.empty() && finished.size() < batch) {
+    while (!writes.pending.empty() && remaining > 0) {
         WriteQueue::Request& front = writes.pending.front();
         const std::size_t left = front.bytes - front.sent;
         if (remaining >= left) {
@@ -340,11 +444,7 @@ void Conn::Impl::handle_write_done(const error_code_t& ec, std::size_t n)
 
     // 配额与统计：只按"完整写完"的笔计（部分写的那笔仍占着配额）。
     for (const auto& req : finished) {
-        {
-            std::lock_guard<std::mutex> lock(quota_mutex);
-            reserved_bytes = (reserved_bytes >= req.bytes) ? (reserved_bytes - req.bytes) : 0;
-            reserved_count = (reserved_count > 0) ? (reserved_count - 1) : 0;
-        }
+        release_send_quota(req.bytes);
         bytes_written.fetch_add(static_cast<std::uint64_t>(req.bytes), std::memory_order_relaxed);
         detail::stats_on_write(static_cast<std::uint64_t>(req.bytes));
         if (req.bytes > 0) {
@@ -357,9 +457,9 @@ void Conn::Impl::handle_write_done(const error_code_t& ec, std::size_t n)
     // ---- 逐笔回调：发了几笔就回调几次（契约"受理即恰好一次"）----
     for (auto& req : finished) {
         if (was_closed) {
-            notify_write(normalize_close_error(close_reason), req.buf, req.bytes);
+            notify_write_request(normalize_close_error(close_reason), req, req.bytes);
         } else {
-            notify_write(std::error_code{}, req.buf, req.bytes);
+            notify_write_request(std::error_code{}, req, req.bytes);
         }
     }
 
@@ -394,6 +494,49 @@ void Conn::Impl::notify_write(const error_code_t& ec, const ConstBuf& buf,
         h->on_write(ec, buf, n);
     } catch (...) {
         // 契约要求回调不抛异常；这里兜底，避免异常穿过 io 线程。
+    }
+}
+
+void Conn::Impl::notify_write_request(const error_code_t& ec,
+                                      const WriteQueue::Request& req,
+                                      std::size_t n) noexcept
+{
+    if (!req.scatter) {
+        notify_write(ec, req.buf, n);
+        return;
+    }
+    notify_write_parts(ec, req, n);
+}
+
+void Conn::Impl::notify_write_parts(const error_code_t& ec,
+                                    const WriteQueue::Request& req,
+                                    std::size_t n) noexcept
+{
+    // 与 notify_write 相同的强引用/退休快照规则：回调对象必须活到本次调用结束。
+    std::shared_ptr<ConnHandler> h;
+    if (handler && handler_inited) {
+        h = handler;
+    } else if (retired_handler) {
+        h = retired_handler;
+    }
+    if (!h) {
+        return;
+    }
+
+    WritePartsHandler* sink = h->write_parts_handler();
+    if (sink == nullptr) {
+        // 设计上 accept_write_parts 已在受理前确认能力；走到这里说明 handler
+        // 自身违反契约（只能返回稳定 sink）。不回调未知对象，避免越界。
+        return;
+    }
+
+    WriteView view;
+    view.parts = req.parts_data();
+    view.count = req.part_count;
+    try {
+        sink->on_write_parts(ec, view, n);
+    } catch (...) {
+        // 回调契约：不得抛出。这里兜底，异常不穿过 io 线程。
     }
 }
 
@@ -1051,10 +1194,7 @@ void Conn::Impl::do_close(const error_code_t& reason) noexcept
     recv_ka.timer.cancel(ignored);
     send_ka.timer.cancel(ignored);
 
-    // 3) 配额清零（后续 async_* 因 closed 直接返回 false，不会再加）。
-    release_all_quota();
-
-    // 4) 收集未完成的读/写请求：**必须各自被回调恰好一次**（非 0 错误码）。
+    // 3) 收集未完成的读/写请求：**必须各自被回调恰好一次**（非 0 错误码）。
     //    旧实现直接 fini() 掉队列，用户回调静默丢失。
     std::optional<ReadQueue::Request> read_req = reads.take_in_flight();
     std::deque<WriteQueue::Request>  write_reqs = writes.drain();
@@ -1062,27 +1202,33 @@ void Conn::Impl::do_close(const error_code_t& reason) noexcept
 
     const error_code_t user_ec = normalize_close_error(reason);
 
-    // 5) 读通知（若有）：把在途缓冲连同错误码一起归还。
+    // 4) 读通知（若有）：把在途缓冲连同错误码一起归还。
     if (read_req.has_value()) {
         notify_read(user_ec, read_req->buf, std::size_t{0});
     }
 
-    // 6) 写通知：按受理顺序（FIFO）逐个归还，每个恰好一次。
+    // 5) 写通知：按受理顺序（FIFO）逐个归还，每个恰好一次。
     for (WriteQueue::Request& req : write_reqs) {
         // 已部分写出的那笔，把真实已发字节数带回去（不是恒为 0）
-        notify_write(user_ec, req.buf, req.sent);
+        release_send_quota(req.bytes);
+        notify_write_request(user_ec, req, req.sent);
     }
 
-    // 7) on_close：只有 on_open 成功过的 handler 才配平调用。
+    // 5.5) 此时队列中的请求已全部归还；再清一次，兜底覆盖“已受理但投递到
+    //      io 线程、尚未执行的 do_accept_write 任务”仍占着的配额。这些任务
+    //      稍后看到 closing 会再次 release（clamp 后为 0）。
+    release_all_quota();
+
+    // 6) on_close：只有 on_open 成功过的 handler 才配平调用。
     finish_handler();
 
-    // 8) on_linkdown：只有"连接曾成功建立并交给 Linkable"的才通知。
+    // 7) on_linkdown：只有"连接曾成功建立并交给 Linkable"的才通知。
     notify_linkdown();
 
-    // 9) 从 Mechanism 的连接表摘除（恰好一次）。
+    // 8) 从 Mechanism 的连接表摘除（恰好一次）。
     //    必须放在最后：此时用户可见的所有通知都已投递完毕，摘除只影响
     //    `endpoint_count()` 的计数与表内强引用，不会提前让对象析构导致
-    //    上面第 5~8 步访问悬垂。
+    //    上面第 4~7 步访问悬垂。
     fire_unregister();
 }
 
@@ -1093,11 +1239,30 @@ void Conn::Impl::release_all_quota() noexcept
     reserved_count = 0;
 }
 
+void Conn::Impl::release_send_quota(std::size_t bytes) noexcept
+{
+    std::lock_guard<std::mutex> lock(quota_mutex);
+    reserved_bytes = (reserved_bytes >= bytes) ? (reserved_bytes - bytes) : 0;
+    reserved_count = (reserved_count > 0) ? (reserved_count - 1) : 0;
+}
+
 void Conn::Impl::set_send_limit(std::size_t bytes, std::size_t count) noexcept
 {
     std::lock_guard<std::mutex> lock(quota_mutex);
     limit_bytes = bytes;
     limit_count = count;
+}
+
+WriteQueueStats Conn::Impl::write_queue_stats() const noexcept
+{
+    WriteQueueStats out;
+    std::lock_guard<std::mutex> lock(quota_mutex);
+    out.queued_requests       = static_cast<std::uint64_t>(reserved_count);
+    out.queued_bytes          = static_cast<std::uint64_t>(reserved_bytes);
+    out.peak_requests         = peak_reserved_requests;
+    out.peak_bytes            = peak_reserved_bytes;
+    out.queue_full_rejections = queue_full_rejections;
+    return out;
 }
 
 void Conn::Impl::finish_handler() noexcept
@@ -1256,7 +1421,39 @@ bool Conn::write(ConstBuf buf)
     if (!m_impl) {
         return false;
     }
+    return !m_impl->accept_write(std::move(buf));
+}
+
+bool Conn::write_parts(const ConstBuf* parts, std::size_t count)
+{
+    if (!m_impl) {
+        return false;
+    }
+    return !m_impl->accept_write_parts(parts, count);
+}
+
+std::error_code Conn::try_write(ConstBuf buf)
+{
+    if (!m_impl) {
+        return make_boost_error_code(NetErrc::not_connected);
+    }
     return m_impl->accept_write(std::move(buf));
+}
+
+std::error_code Conn::try_write_parts(const ConstBuf* parts, std::size_t count)
+{
+    if (!m_impl) {
+        return make_boost_error_code(NetErrc::not_connected);
+    }
+    return m_impl->accept_write_parts(parts, count);
+}
+
+WriteQueueStats Conn::write_queue_stats() const noexcept
+{
+    if (!m_impl) {
+        return WriteQueueStats{};
+    }
+    return m_impl->write_queue_stats();
 }
 
 void Conn::set_send_queue_limit(std::size_t bytes, std::size_t count)

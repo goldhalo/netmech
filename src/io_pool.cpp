@@ -114,7 +114,8 @@ IoPool& IoPool::global()
     return *instance;
 }
 
-IoPool::IoPool(std::size_t threads)
+IoPool::IoPool(std::size_t threads, std::function<void(std::size_t)> on_thread_start)
+    : thread_start_hook_(std::move(on_thread_start))
 {
     // 归一化在 global() 里做一次；这里再收敛一次，保证 size_ 恒 >= 1。
     size_ = normalize_threads(threads);
@@ -134,6 +135,7 @@ bool IoPool::start(std::size_t request_threads)
         guards_.reserve(request_threads);
         threads_.reserve(request_threads);
 
+        const std::function<void(std::size_t)> on_start = thread_start_hook_;
         for (std::size_t i = 0; i < request_threads; ++i) {
             contexts_.emplace_back(std::make_shared<io_context_t>());
         }
@@ -156,7 +158,15 @@ bool IoPool::start(std::size_t request_threads)
             io_context_t* const ctx = contexts_[i].get();
             // 线程函数只捕获裸指针：io_context 的存活由本对象（shared_ptr 链）保证。
             // 本类析构保证 join 之后才销毁 contexts_，故无悬垂。
-            threads_.emplace_back([ctx]() {
+            threads_.emplace_back([ctx, on_start, i]() {
+                // 启动钩子先于 run() 执行：调用方可以在此设置线程名 / 线程局部
+                // 标记。钩子异常只影响它自己，不能拖垮 io 线程。
+                if (on_start) {
+                    try {
+                        on_start(i);
+                    } catch (...) {
+                    }
+                }
                 try {
                     ctx->run();
                 } catch (...) {
@@ -426,6 +436,33 @@ io_context_t& IoPool::next_io_context() noexcept
     // contexts_ 只在 start() 期间被写入，之后只读；start() 返回前不暴露 this
     // （create() 返回后才可见），因此此处无需加锁。
     return *contexts_[idx];
+}
+
+io_context_t& IoPool::context_at(std::size_t index) noexcept
+{
+    // contexts_ 为空只可能发生在构造失败/尚未 start 的内部路径；Public Runtime
+    // 在 start 成功后才暴露，真实调用不会走到 size_ == 0。
+    const std::size_t idx = (size_ == 0) ? 0 : (index % size_);
+    return *contexts_[idx];
+}
+
+bool IoPool::post(std::size_t index, std::function<void()> fn) noexcept
+{
+    if (!fn || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    try {
+        asio::post(context_at(index),
+                   [fn = std::move(fn)]() mutable {
+                       try {
+                           fn();
+                       } catch (...) {
+                       }
+                   });
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool IoPool::is_io_thread() const noexcept

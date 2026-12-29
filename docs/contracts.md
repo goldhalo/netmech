@@ -104,3 +104,20 @@
 | 9.3 | 定时器类用例（`test_udp_timer.cpp`）需要用真实时间流逝，属例外 | 用例注释说明 |
 | 9.4 | 测试夹具跨线程共享状态必须加锁/快照（TSan job 会抓） | CI TSan |
 | 9.5 | CI 质量检查：`test/` 下出现 `sleep_for(≥200ms)` 直接判失败 | quality job |
+
+## 10. 散集写、调度与 socket 扩展（v0.92）
+
+| # | 契约 | 测试 |
+|---|---|---|
+| 10.1 | 一笔 `write_parts()` 对应恰好一次 `on_write_parts()`；跨多个系统调用/batch 也不拆成多次、不重复 | `test_conn_parts.cpp` |
+| 10.2 | 散集写与单缓冲写共用 FIFO：受理顺序 = 流上字节顺序 = 完成回调顺序 | `test_conn_parts.cpp` |
+| 10.3 | 散集写关闭时，未完成请求的 `on_write_parts()` 以非空错误、原 part 列表各回调一次，且先于 `on_close()` | `test_conn_parts.cpp` |
+| 10.4 | 队列满只让本次写返回 `buffer_full`/`false`，连接不断；`queue_full_rejections` 仅统计这类拒绝 | `test_conn_parts.cpp` |
+| 10.5 | `write_queue_stats()` 的当前量与峰值按"逻辑写请求"和总字节计；峰值/拒绝数不在队列清空后复位 | `test_conn_parts.cpp` |
+| 10.6 | `Runtime::post()` 在目标 io 线程执行；`io_index` 取模；异常吞掉 | `test_runtime_sched.cpp` |
+| 10.7 | `on_thread_start` 每条 io 线程恰好一次；钩子抛异常不影响线程继续运行 | `test_runtime_sched.cpp` |
+| 10.8 | `after()` 一次性、`every()` 周期；`cancel()` 后不再回调（已开始的回调可能跑完）；释放句柄不取消 | `test_runtime_sched.cpp` |
+| 10.9 | `Runtime::shutdown()` 后 `post()` 返回 false、新定时返回无效句柄、未触发定时不再回调 | `test_runtime_sched.cpp` |
+| 10.10 | `socket_option_hook` 对 listener / accepted / connecting 均以对应角色、有效原生句柄调用 | `test_socket_hook.cpp` |
+| 10.11 | 钩子失败：listener → `listen()` 返回该错误且不留监听器；connecting → `connect()` 返回该错误且无 linkup/linkfail；accepted → `on_accept_failed()` 且不进 `on_accept()` | `test_socket_hook.cpp` |
+| 10.12 | 钩子抛出异常按 `invalid_argument` 处理，不留半个监听器 | `test_socket_hook.cpp` |

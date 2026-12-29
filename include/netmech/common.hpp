@@ -197,6 +197,7 @@ struct ConstBuf {
 ///  * @c tls_cert_rejected      对端证书未通过校验（指纹不匹配 / 链不可信 / 主机名不符）。
 ///  * @c tls_unsupported        本构建未启用 TLS（`NETMECH_TLS=OFF`），或该接口不支持。
 ///  * @c tls_truncated          对端在未发送 close_notify 的情况下关闭了 TLS 连接（截断）。
+///  * @c not_enough_memory     库内部保存请求元数据时内存不足（极少见；请求未受理、未回调）。
 enum class NetErrc {
     ok = 0,
     not_initialized,
@@ -216,6 +217,7 @@ enum class NetErrc {
     tls_cert_rejected,     ///< 对端证书被拒绝（v0.91：指纹 pin / 链校验 / 主机名）
     tls_unsupported,       ///< 未启用 TLS 或该接口不支持
     tls_truncated,         ///< 对端未发 close_notify 就断开（可能被截断）
+    not_enough_memory,     ///< 保存请求元数据时内存不足（未受理、不回调）
 };
 
 // -----------------------------------------------------------------------------

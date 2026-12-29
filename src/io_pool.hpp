@@ -41,6 +41,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -206,6 +207,18 @@ public:
     /// @warning 仅限建立连接/接收器时使用；线程安全（原子自增 + 取模）。
     io_context_t& next_io_context() noexcept;
 
+    /// 取指定序号的 io_context（按 size 取模）。
+    ///
+    /// @note 与 next_io_context() 不同，本函数不推进 round-robin 游标，供
+    ///       Runtime 把自定义任务 / 定时器绑定到固定分片。
+    [[nodiscard]] io_context_t& context_at(std::size_t index) noexcept;
+
+    /// 把任务投递到指定 io_context（按 size 取模）。
+    ///
+    /// @return false = 任务为空或池已停止（未受理）；true = 已排入队列。
+    /// @note 任务异常由本函数吞掉，不会穿出 io 线程。
+    [[nodiscard]] bool post(std::size_t index, std::function<void()> fn) noexcept;
+
     /// 为指定 io_context 建立一条新的 strand。
     ///
     /// @param[in] ioc 目标 io_context。
@@ -256,7 +269,9 @@ public:
 
 protected:
     /// 由 create() 调用。
-    explicit IoPool(std::size_t threads);
+    /// @param[in] on_thread_start 每条 io 线程启动时的可选钩子（Runtime 注入）。
+    explicit IoPool(std::size_t threads,
+                    std::function<void(std::size_t)> on_thread_start = {});
 
 private:
     /// 启动线程；失败返回 false（已启动的线程会被回收）。
@@ -268,6 +283,8 @@ private:
     std::size_t                                        size_ = 0;   ///< 归一化后的线程数
     std::atomic<bool>                                  running_{false};
     std::atomic<std::size_t>                           rr_{0};      ///< round-robin 游标
+    /// 线程启动钩子（仅 Runtime::create 注入；IoPool::global() 为空）。
+    std::function<void(std::size_t)>                    thread_start_hook_;
     /// 保护 contexts_ / guards_ / threads_ / io_thread_ids_。
     /// 声明为 mutable：is_io_thread() 是 const 查询但需要加锁读取 id 列表。
     mutable std::mutex                                 mutex_;

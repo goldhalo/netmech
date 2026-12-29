@@ -55,6 +55,7 @@
 
 #include "netmech/common.hpp"
 #include "netmech/linkable.hpp"
+#include "netmech/socket_options.hpp"
 #include "netmech/tls.hpp"
 // ↑ 本头直接用 std::weak_ptr<Linkable> 作为参数类型。缺这个 include 时，
 //   单独 #include <netmech/mechanism.hpp> 会报 "Linkable was not declared"
@@ -162,10 +163,13 @@ public:
     struct Config {
         /// 单连接发送队列的**字节总量**上限（反压阈值），默认 2 MiB。
         /// 超限时 async_write 返回 false（NetErrc::buffer_full），不断链。
+        /// 0 表示不限字节。上限在每条 Conn 创建时应用，之后可用
+        /// Conn::set_send_queue_limit() 逐连接覆盖。
         std::size_t send_queue_bytes = 2 * 1024 * 1024;
 
         /// 单连接发送队列的**请求个数**上限，默认 256。
         /// 与 send_queue_bytes 是与关系：任一超限即拒绝。
+        /// 0 表示不限个数。
         std::size_t send_queue_count = 256;
 
         /// 是否为新建的 socket 设置 TCP_NODELAY（禁用 Nagle）。
@@ -203,6 +207,23 @@ public:
         /// @note 只对 TLS 生效；明文连接不占配额。
         /// @note 默认 64：按"4 条 io 线程 × 16"估的起点，按实测调整。
         std::size_t max_inflight_tls_handshakes = 64;
+
+        /// 原生 socket 选项扩展回调（可空）。
+        ///
+        /// 在 netmech 自身的 socket 选项应用之后调用，时机按角色区分：
+        ///  - `listener`：acceptor 已 open，尚未 bind/listen；回调失败会让
+        ///    `listen()` 直接返回该错误，不会留下半个监听器；
+        ///  - `accepted`：accept 已成功且基础选项已设置，尚未创建 Conn / 交给
+        ///    Linkable；回调失败会关闭该连接并调用
+        ///    `Linkable::on_accept_failed(remote, ec)`，不会调用 `on_accept`；
+        ///  - `connecting`：客户端 socket 已 open 且基础选项已设置，尚未
+        ///    bind/connect；回调失败会让 `connect()` 同步返回该错误，不产生
+        ///    `on_linkup` / `on_linkfail` 回调。
+        ///
+        /// 回调抛出的异常按 `NetErrc::invalid_argument` 处理。
+        /// 实现必须线程安全（accept / connect / listen 可能并发）。
+        /// 详见 `netmech/socket_options.hpp`。
+        SocketOptionHook socket_option_hook;
 
     };
 
@@ -457,6 +478,25 @@ public:
     /// @note 实现是一次哈希查找，相对于一次系统调用可忽略。
     /// @note 跨线程安全。
     bool write(std::uint64_t conn_id, ConstBuf buf);
+
+    /// 散集写（按连接 id）：语义同 `Conn::write_parts()`。
+    [[nodiscard]] bool write_parts(std::uint64_t conn_id,
+                                   const ConstBuf* parts,
+                                   std::size_t count);
+
+    /// 带受理原因的写（按连接 id）。
+    ///
+    /// @return 空 = 已受理；连接 id 不存在返回 `NetErrc::not_connected`；
+    ///         其余语义同 `Conn::try_write()`。
+    [[nodiscard]] std::error_code try_write(std::uint64_t conn_id, ConstBuf buf);
+
+    /// 带受理原因的散集写（按连接 id）。
+    ///
+    /// @return 空 = 已受理；连接 id 不存在返回 `NetErrc::not_connected`；
+    ///         其余语义同 `Conn::try_write_parts()`。
+    [[nodiscard]] std::error_code try_write_parts(std::uint64_t conn_id,
+                                                  const ConstBuf* parts,
+                                                  std::size_t count);
 
     /// 关闭指定连接。等价于找到该连接后调用 `Conn::close()`。
     /// @return false = 该 id 不存在（已经关闭或从未存在）。

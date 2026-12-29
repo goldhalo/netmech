@@ -50,10 +50,12 @@
 #include "netmech/export.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
 
 // 本头**不引 asio**：对外只暴露 netmech::Address，asio 的 endpoint 不出现在接口上。
 
@@ -62,6 +64,18 @@
 #include "netmech/linkable.hpp"
 
 namespace netmech {
+
+/// 单连接发送队列的快照（诊断用）。
+///
+/// “一笔请求”= 一次被受理的 `write()` 或 `write_parts()`（无论它包含几个
+/// 缓冲区段）。`queued_*` 包含已经交给内核、但尚未完成回调的请求。
+struct WriteQueueStats {
+    std::uint64_t queued_requests = 0;          ///< 当前已受理未完成请求数
+    std::uint64_t queued_bytes = 0;             ///< 当前已受理未完成字节数
+    std::uint64_t peak_requests = 0;            ///< 本连接历史峰值（请求数）
+    std::uint64_t peak_bytes = 0;               ///< 本连接历史峰值（字节数）
+    std::uint64_t queue_full_rejections = 0;    ///< 因队列上限被拒绝的次数
+};
 
 // 注：`tcp` 别名（== asio::ip::tcp）定义在 fwd.hpp 中，全模块统一使用。
 
@@ -214,6 +228,67 @@ public:
     /// @par 线程安全性
     ///  - 可从任意线程调用；完成通知在该连接所在的 io 线程上执行。
     bool write(ConstBuf buf);
+
+    // -------------------------------------------------------------------------
+    // 写（散集 / 带明确受理结果）
+    // -------------------------------------------------------------------------
+
+    /// 提交一笔**散集写**：把 `parts[0..count)` 按顺序作为同一笔请求发送。
+    ///
+    /// @param[in] parts 缓冲区数组；函数返回后调用方即可释放该数组本身，
+    ///                  但各缓冲区内存（及其 owner）必须保持有效到
+    ///                  `on_write_parts()` 返回。
+    /// @param[in] count 缓冲区个数；必须 > 0，且各 part 的总字节数 > 0。
+    ///                  零字节 part 允许存在，会被原样带回回调。
+    /// @return true = 已受理（保证恰好一次 `on_write_parts`）；
+    ///         false = 未受理（不回调）。
+    ///
+    /// @par 为什么需要它
+    ///  一帧通常由“固定帧头 + 一个或多个消息块”组成。逐块调用 `write()`
+    ///  既会把一帧拆成多笔请求，也无法在队列满时保证帧的原子性。`write_parts`
+    ///  把一组缓冲区作为**一笔**请求：要么整体受理，要么整体不受理；写入顺序
+    ///  与流上的字节顺序都与数组顺序一致。
+    ///
+    /// @par 完成语义
+    ///  一次调用对应恰好一次 `WritePartsHandler::on_write_parts()`；底层可以
+    ///  分多个系统调用写出，或在多个请求之间合并。不会对每个 part 各回调一次。
+    ///
+    /// @par 处理器要求
+    ///  handler 必须通过 `ConnHandler::write_parts_handler()` 提供
+    ///  `WritePartsHandler`；否则返回 false（`try_write_parts` 返回
+    ///  `NetErrc::invalid_argument`）。必须在 handler 已安装后调用（`on_open`
+    ///  内即可）。
+    ///
+    /// @note 队列计数按**一笔请求**计，而不是按 part 个数；见
+    ///       `WriteQueueStats`。
+    [[nodiscard]] bool write_parts(const ConstBuf* parts, std::size_t count);
+
+    /// `write()` 的带原因版本。
+    ///
+    /// @return 空 error_code = 已受理（保证恰好一次 `on_write`）；否则为：
+    ///         * `NetErrc::invalid_argument` 空缓冲 / 空指针；
+    ///         * `NetErrc::buffer_full` 发送队列达到上限，**连接仍然可用**；
+    ///         * `NetErrc::link_closed` 连接正在关闭/已关闭，或内部投递失败。
+    /// @note 成功受理的语义、顺序与回调方式和 `write()` 完全一致。
+    [[nodiscard]] std::error_code try_write(ConstBuf buf);
+
+    /// `write_parts()` 的带原因版本。
+    ///
+    /// @return 空 = 已受理；否则为：
+    ///         * `NetErrc::invalid_argument` 参数非法，或 handler 未提供
+    ///           `WritePartsHandler`；
+    ///         * `NetErrc::buffer_full` 发送队列达到上限，**连接仍然可用**；
+    ///         * `NetErrc::link_closed` 连接正在关闭/已关闭，或内部投递失败。
+    /// @note 极少数情况下拷贝缓冲区描述符可能内存不足，此时返回
+    ///       `NetErrc::not_enough_memory`；同样不占用配额、不回调。
+    [[nodiscard]] std::error_code try_write_parts(const ConstBuf* parts, std::size_t count);
+
+    /// 发送队列快照（线程安全，best-effort）。
+    ///
+    /// 计的是已受理未完成的**逻辑写请求**：`write()` 与 `write_parts()` 都算
+    /// 一笔；`queued_bytes` 按实际缓冲总字节数统计。峰值与拒绝对本连接累计，
+    /// 不随队列清空而复位。
+    [[nodiscard]] WriteQueueStats write_queue_stats() const noexcept;
 
     // -------------------------------------------------------------------------
     // 发送队列配额

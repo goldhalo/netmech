@@ -103,7 +103,10 @@ bool apply_listen_socket_options(asio::ip::tcp::acceptor& acceptor,
 
 } // namespace
 
-Acceptor::Acceptor(IoPool& pool, DeliverFn deliver, bool tcp_nodelay)
+Acceptor::Acceptor(IoPool& pool,
+                   DeliverFn deliver,
+                   bool tcp_nodelay,
+                   SocketOptionHook socket_option_hook)
     // ★ `pool_` 先初始化（拷贝而非 move）：它必须**先于** `ioc_` 就绪，
     //   否则 `ioc_` 会指向一个已经失效的 context。拷贝保留了入参 `pool`，
     //   `context_of(pool)` 才拿得到有效的池。
@@ -114,6 +117,7 @@ Acceptor::Acceptor(IoPool& pool, DeliverFn deliver, bool tcp_nodelay)
     , pending_socket_(ioc_)
     , deliver_(std::move(deliver))
     , tcp_nodelay_(tcp_nodelay)
+    , socket_option_hook_(std::move(socket_option_hook))
 {
 }
 
@@ -167,6 +171,16 @@ error_code_t Acceptor::open(const endpoint_t& local, std::uint32_t backlog)
             open_error_ = ec;
             acceptor_.close(ignored_local);
             return ec;
+        }
+        // 调用方扩展点：在 netmech 自己的选项之后、bind/listen 之前应用。
+        // 失败按 listen 失败处理，不留下半个监听器。
+        {
+            const error_code_t hook_ec = apply_socket_option_hook(acceptor_);
+            if (hook_ec) {
+                open_error_ = hook_ec;
+                acceptor_.close(ignored_local);
+                return hook_ec;
+            }
         }
         acceptor_.bind(local_, ec);
         if (ec) {
@@ -338,6 +352,22 @@ void Acceptor::configure_socket(socket_t& sock) noexcept
     }
 }
 
+error_code_t Acceptor::apply_socket_option_hook(asio::ip::tcp::acceptor& acc) noexcept
+{
+    if (!socket_option_hook_) {
+        return error_code_t{};
+    }
+    try {
+        return socket_option_hook_(
+            static_cast<std::uintptr_t>(acc.native_handle()),
+            SocketRole::listener);
+    } catch (...) {
+        // 回调契约要求不抛；抛出按非法参数处理，且必须让 listen/reopen 失败，
+        // 而不是带着未知选项继续监听。
+        return make_boost_error_code(NetErrc::invalid_argument);
+    }
+}
+
 void Acceptor::do_accept()
 {
     // io 线程内。若已停止则不再发起。
@@ -498,6 +528,13 @@ bool Acceptor::reopen_acceptor()
         if (!apply_listen_socket_options(fresh, ec)) {
             fresh.close(ignored_local);
             return false;
+        }
+        {
+            const error_code_t hook_ec = apply_socket_option_hook(fresh);
+            if (hook_ec) {
+                fresh.close(ignored_local);
+                return false;   // 退避后重试；inject 错误留给调用方日志/观测
+            }
         }
         fresh.bind(bound_local_, ec);
         if (ec) {

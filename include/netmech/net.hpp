@@ -55,6 +55,7 @@
 #include "netmech/common.hpp"
 #include "netmech/stats.hpp"
 #include "netmech/runtime.hpp"
+#include "netmech/socket_options.hpp"
 
 // TLS 配置（v0.91）。只是纯 C++ 值类型：
 //   * `NETMECH_TLS=OFF` 的构建里它照样存在，只是传了会得到 tls_unsupported；

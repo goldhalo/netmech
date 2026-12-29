@@ -161,6 +161,7 @@ enum class NetErrc {
     tls_cert_rejected,     // 对端证书被拒（指纹 pin / 链校验 / 主机名）
     tls_unsupported,       // 本构建未启用 TLS，或该接口不支持
     tls_truncated,         // 对端未发 close_notify 就断开（可能被截断）
+    not_enough_memory,     // 保存请求元数据时内存不足（未受理、不回调）
 };
 ```
 
@@ -260,6 +261,60 @@ bool write(ConstBuf buf);
 > **顺序保证**：所有被受理的 write，数据在 TCP 流上的顺序、以及 `on_write` 的完成顺序，
 > 与**受理顺序**严格一致。多线程并发调用也确定（受理顺序 = 队列锁获取顺序）。
 
+#### 散集写与带原因的受理结果
+
+```cpp
+bool write_parts(const ConstBuf* parts, std::size_t count);
+std::error_code try_write(ConstBuf buf);
+std::error_code try_write_parts(const ConstBuf* parts, std::size_t count);
+```
+
+`write_parts()` 把 `parts[0..count)` 作为**一笔**请求：
+
+- 整个数组要么全部受理、要么全部不受理；不会出现"只受理了前几个缓冲区"；
+- 流上的字节顺序与数组顺序一致；底层仍可跨请求合并、或把一笔拆成多次系统调用；
+- 无论拆成几次系统调用，一笔请求**只回调一次** `WritePartsHandler::on_write_parts()`；
+- 队列计数按**一笔请求**算，不按 part 个数算；
+- 各 part 的总字节数必须 > 0；允许夹带零长度 part，它会原样回到 `WriteView`；
+- 数组本身在函数返回后即可释放，各 part 的内存（及其 `owner`）必须活到完成回调返回；
+- handler 必须实现 `WritePartsHandler`（见 §3.6），否则返回
+  `NetErrc::invalid_argument`；可在 `on_open` 中调用。
+
+`try_write()` / `try_write_parts()` 与对应的 bool 版本**受理语义完全相同**，只是把
+"未受理"的原因显式返回：
+
+| 返回 | 含义 |
+|---|---|
+| 空 `error_code` | 已受理，保证恰好一次完成回调 |
+| `NetErrc::invalid_argument` | 空缓冲 / 空指针 / 总字节为 0 / handler 不支持散集写 |
+| `NetErrc::buffer_full` | 发送队列达到上限；**连接仍然可用**，可等完成回调后重试 |
+| `NetErrc::link_closed` | 连接正在关闭/已关闭，或内部投递失败 |
+
+`try_write_parts()` 在极少数情况下可能因拷贝缓冲区描述符失败而返回
+`NetErrc::not_enough_memory`。失败一律不占用配额、不回调。
+
+> 单缓冲的 `write()` 仍走 `ConnHandler::on_write()`；`write_parts()` 走
+> `WritePartsHandler::on_write_parts()`。两类请求共用同一个 FIFO 队列，它们的
+> 受理顺序与完成回调顺序一致。
+
+#### 发送队列快照
+
+```cpp
+struct WriteQueueStats {
+    std::uint64_t queued_requests;        // 当前已受理未完成请求数（含在途）
+    std::uint64_t queued_bytes;           // 当前已受理未完成字节数
+    std::uint64_t peak_requests;          // 本连接历史峰值
+    std::uint64_t peak_bytes;
+    std::uint64_t queue_full_rejections;  // 仅统计因队列上限被拒的次数
+};
+WriteQueueStats write_queue_stats() const noexcept;
+```
+
+快照加锁读取、线程安全。`queued_*` 是即时值，峰值/拒绝数在本连接生命周期内累计、
+不随队列清空而复位。`write()` 的 `false` 和 `try_write*()` 的 `buffer_full`
+都属于"因队列上限被拒"，都会增加 `queue_full_rejections`；连接不存在、已关闭、
+参数非法不计入。
+
 #### 发送队列上限（反压阈值）
 
 ```cpp
@@ -327,6 +382,7 @@ public:
     virtual void on_write(std::error_code ec, ConstBuf buf, std::size_t n) = 0;
     virtual void on_close() = 0;
     virtual void on_idle(const IdleInfo& info) {}
+    virtual WritePartsHandler* write_parts_handler() noexcept { return nullptr; }
 };
 ```
 
@@ -399,6 +455,44 @@ virtual void on_idle(const IdleInfo& info) {}
 **每拍都调**，不是只在超时时调一次。`info.missed` 从 1 递增到 `limit`，
 第 `limit` 次返回之后才断链。
 
+### 3.6 散集写：`WritePartsHandler`
+
+```cpp
+struct WriteView {
+    const ConstBuf* parts;   // 仅回调期间有效，指向库内保存的描述符数组
+    std::size_t     count;
+};
+
+class WritePartsHandler {
+public:
+    virtual ~WritePartsHandler() = default;
+    virtual void on_write_parts(std::error_code ec, WriteView bufs, std::size_t n) = 0;
+};
+```
+
+一次性完成语义与 `on_write` 相同，区别只是归还的是整组 part：
+
+- `ec` 为空：整笔写完成，`n == 各 part 大小之和`，`bufs` 原样返回所有 part；
+- `ec` 非空：写未完成（连接关闭 / IO 错误），`n` 是已写出字节数，`bufs` 仍原样返回；
+- 关闭时所有未完成请求的 `on_write_parts` 都在 `on_close` 之前调用；
+- 一笔散集写无论底层拆成几次系统调用，都只回调一次。
+
+启用方式：让 handler 同时继承 `WritePartsHandler`，并覆盖
+`ConnHandler::write_parts_handler()` 返回 `this`。库在连接建立时缓存"是否支持"，
+因此 `on_open` 中就能调用 `write_parts()`。
+
+```cpp
+class FrameWriter : public ConnHandler, public WritePartsHandler {
+    WritePartsHandler* write_parts_handler() noexcept override { return this; }
+    void on_write_parts(std::error_code ec, WriteView v, std::size_t n) override {
+        if (ec) { /* v.parts[0..v.count) 原样归还；n 为已写出字节 */ }
+    }
+    // ... on_open / on_read / on_write / on_close
+};
+```
+
+`on_write` 只服务单缓冲写，`on_write_parts` 只服务散集写；两者按 FIFO 交错到达。
+
 ---
 
 ---
@@ -416,7 +510,7 @@ public:
     virtual std::shared_ptr<ConnHandler> on_linkup(Conn& c)      { return nullptr; }
     virtual void on_linkdown(Conn& c)                            {}
     virtual void on_linkfail(const Address& remote, std::error_code ec) {}
-    // v0.91：服务端在"接管前"协商失败（TLS 握手失败/超时/配额满）
+    // 服务端在"接管前"失败（TLS 握手失败/超时/配额满、socket 选项钩子失败）
     virtual void on_accept_failed(const Address& remote, std::error_code ec) {}
 };
 ```
@@ -427,7 +521,7 @@ public:
 | `on_linkup` | **客户端**：connect 成功（TLS 下 = 握手已成功） |
 | `on_linkdown` | 曾经接管的连接关闭（此前必然 `on_accept`/`on_linkup` 过） |
 | `on_linkfail` | 客户端 connect 失败（超时 / 拒绝 / 不可达 / TLS 握手失败） |
-| `on_accept_failed` | **服务端**：接管前的协商失败（TLS 握手失败/超时/配额满）；**不会**再有 `on_accept` 或 `on_linkdown` |
+| `on_accept_failed` | **服务端**：接管前失败（TLS 握手失败/超时/配额满，`socket_option_hook` 对 accepted socket 失败）；**不会**再有 `on_accept` 或 `on_linkdown` |
 
 ### 返回值语义（`on_accept` / `on_linkup`）
 
@@ -463,6 +557,7 @@ struct Config {
     bool          linger_zero      = false;           // true = close 时发 RST
     std::size_t   socket_buf_size  = 256 * 1024;      // SO_SNDBUF / SO_RCVBUF，0=不设
     std::size_t   max_inflight_tls_handshakes = 64;   // v0.91：并发 TLS 握手上限（0=不限）
+    SocketOptionHook socket_option_hook;              // 原生 socket 选项扩展（可空）
 };
 ```
 
@@ -475,6 +570,10 @@ struct Config {
 
 > ⚠️ `false` 时主动关闭方进入 TIME_WAIT（约 2 分钟）。连接建立速率超过
 > **约 136 次/秒**时，Windows 的 16384 个动态端口会被耗尽。
+
+`send_queue_bytes` / `send_queue_count` 在每条 `Conn` 创建时应用，是
+`write()` / `write_parts()` 的默认反压阈值（0 = 该维度不限）。后续可用
+`Conn::set_send_queue_limit()` 逐连接覆盖。
 
 ### 5.2 创建
 
@@ -588,6 +687,9 @@ local_address_of(const Address& local) const;
 
 ```cpp
 bool write(std::uint64_t conn_id, ConstBuf buf);
+bool write_parts(std::uint64_t conn_id, const ConstBuf* parts, std::size_t count);
+std::error_code try_write(std::uint64_t conn_id, ConstBuf buf);
+std::error_code try_write_parts(std::uint64_t conn_id, const ConstBuf* parts, std::size_t count);
 bool close(std::uint64_t conn_id) noexcept;
 ```
 
@@ -597,7 +699,11 @@ bool close(std::uint64_t conn_id) noexcept;
 | 接口 | 返回 false 的含义 |
 |---|---|
 | `write` | 连接不存在 / 已关闭 / 队列满（与 `Conn::write` 语义相同） |
+| `write_parts` | 同上；另有 handler 不支持散集写 |
 | `close` | 该 id 不存在（已关闭或从未存在） |
+
+`try_write*` 的受理语义与 §2.3 的 `Conn::try_write*` 相同；连接 id 不存在时返回
+`NetErrc::not_connected`（`Mechanism` 已销毁时返回 `not_initialized`）。
 
 > 与 `Conn::write` 共用同一条发送队列和同一把锁，**受理顺序对所有线程确定**，
 > 两条入口可以混用。
@@ -609,6 +715,30 @@ void close_all() noexcept;
 ```
 
 关闭所有监听器与连接。幂等。之后仍可重新 `listen`（不进入"终态"）。
+
+### 5.9 原生 socket 选项：`socket_option_hook`
+
+```cpp
+enum class SocketRole { listener, accepted, connecting };
+using SocketOptionHook =
+    std::function<std::error_code(std::uintptr_t native_handle, SocketRole role)>;
+```
+
+`Config::socket_option_hook` 在 netmech 自己的选项之后调用，用来设置平台特有选项
+（例如 `SO_KEEPALIVE`、`SO_RCVTIMEO`）。`native_handle` 在 Windows 上是 `SOCKET`、
+POSIX 上是 fd，只在本次回调期间有效。
+
+| 角色 | 调用时机 | 返回非空错误时 |
+|---|---|---|
+| `listener` | acceptor 已 open、netmech 选项已设、尚未 bind/listen | `listen()` 同步返回该错误，不留下监听器；错误在监听器退避重建时同样会让本次重建失败 |
+| `accepted` | accept 成功、基础选项已设、尚未创建 `Conn` | 关闭连接并回调 `Linkable::on_accept_failed(remote, ec)`；不调用 `on_accept` |
+| `connecting` | 客户端 socket 已 open、基础选项已设、尚未 bind/connect | `connect()` 同步返回该错误；不产生 `on_linkup` / `on_linkfail` |
+
+回调可能在不同线程并发执行（监听线程、accept io 线程、connect 调用线程），实现必须
+线程安全；不得阻塞、不得抛出（抛出按 `invalid_argument` 处理）。不要保存原生句柄。
+
+> 关闭语义仍由 `Config::linger_zero` 控制；netmech 不会因为自定义选项改变了
+> linger 就自动改变关闭流程。
 
 ---
 
@@ -748,9 +878,9 @@ rtcp->set_timer(5s, owner, [..]{ /* 也在线程 A */ });
 ### 7.1 为什么定时能力挂在 `UdpEndpoint` 上
 
 `io_context` 在库内部，应用层拿不到。要定时就只能自己起线程——那样回调不在 io 线程上，
-与收包回调共享的状态全得加锁。
-
-所以定时能力直接做在 `UdpEndpoint` 上，**不单独暴露一个 Timer 类**：
+与收包回调共享的状态全得加锁。因此 UDP 端点的周期定时直接做成 `UdpEndpoint` 的成员
+（`set_timer` / `clear_timer`）；宿主级的一次性/周期定时由 `Runtime::after` / `every`
+提供，见 §8。
 
 - 回调天然在**该端点的 io 线程**上执行，与 `on_read` 同线程，共享状态无需加锁；
 - 注册/取消也投递到该线程执行，因此可以从任意线程安全调用；
@@ -834,3 +964,91 @@ ep->set_timer(5s, owner, [ep = ep.get()] {
 
 真实发送失败（发送缓冲满）计入 `stats().datagrams_send_failed()`。
 对实时流这是合理取舍——宁可丢包降码率，也不阻塞调用线程。
+
+---
+
+## 8. `netmech/runtime.hpp`：通用投递、定时与启动钩子
+
+`Runtime` 原本只用来把 io 线程池注入 `Mechanism` / UDP 等对象。v0.92 起，它也向
+上层协议栈提供少量通用调度能力，使上层不再需要自己维护第二套 `io_context`。
+
+### 8.1 线程启动钩子
+
+```cpp
+struct Runtime::Options {
+    std::size_t io_threads = 0;                     // 0 = hardware_concurrency
+    std::function<void(std::size_t)> on_thread_start;
+};
+```
+
+每条 io 线程在进入 `run()` 之前调用一次 `on_thread_start(index)`，`index` 范围
+`[0, io_threads())`。适合设置线程名或线程局部守卫。钩子抛出的异常会被吞掉，
+io 线程照常运行。
+
+> 启动钩子与 `IoPool` 登记线程 id 之间存在时序窗口，**不要在钩子内部依赖
+> `Runtime::is_io_thread()` 判断自身身份**；需要标记时请用线程局部变量。
+
+### 8.2 `post`
+
+```cpp
+bool post(std::size_t io_index, std::function<void()> job) noexcept;
+```
+
+把任务投递到指定 io 线程；`io_index` 按 `io_threads()` 取模。返回 `false` 表示
+未受理（空任务或运行时已停止）。任务异常被吞掉，不会拖垮 io 线程。
+
+- 同一线程上连续 `post` 的任务按投递顺序执行；
+- 与连接回调、定时回调共用同一个 `io_context`，因此天然串行；
+- 与 `shutdown()` 并发时，返回 `true` 的任务仍可能因队列清空而不执行——"必达"的
+  收尾逻辑应在 shutdown 前自行等待完成。
+
+### 8.3 `after` / `every` 与 `RuntimeTimer`
+
+```cpp
+RuntimeTimer after(std::size_t io_index,
+                   std::chrono::milliseconds delay,
+                   std::function<void()> cb) noexcept;
+RuntimeTimer every(std::size_t io_index,
+                   std::chrono::milliseconds interval,
+                   std::function<void()> cb) noexcept;
+
+class RuntimeTimer {
+public:
+    void cancel() noexcept;             // 任意线程、幂等
+    [[nodiscard]] bool running() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept;
+};
+```
+
+- 回调在目标 io 线程执行，与 `post` 及连接回调同线程；`delay` / `interval` 必须 > 0。
+- 参数非法或运行时已停止时返回**无效句柄**（`running() == false`）。
+- `every` 按"上一拍计划时刻 + interval"排下一拍，不累积漂移；落后时从当前时刻重排，
+  不追帧（与 `UdpEndpoint::set_timer` 的节拍策略一致）。
+- 句柄是**可复制的令牌**，**不拥有定时器**：释放句柄不会取消已受理的定时。
+  需要停止请显式 `cancel()`；周期定时器会一直触发。
+- `cancel()` 是尽力而为的：已开始的回调可能仍会执行；周期回调里可安全调用
+  `cancel()` 自停。
+- 一次性定时器触发后 `running() == false`；`Runtime::shutdown()` 后所有句柄的
+  `running() == false`，未触发的定时/已投递的 `post` 任务不再执行。请在上层
+  关闭流程中先 `cancel()` 自己持有的周期定时器。
+- `shutdown()` 只停线程、**不替调用方排空已排队的任务/定时器**；被已排队任务
+  捕获的对象可能要等运行时生命周期结束（进程退出）才释放。关闭期需要及时释放
+  资源时，请在 `shutdown()` 前自行 `cancel()` 定时器并等待必要任务完成。
+- 回调异常被吞掉。`RuntimeTimer` 不延长 `Runtime` 的寿命。
+
+```cpp
+// 把周期任务钉在 1 号 io 线程；相当于上层自己的小时间轮 tick。
+RuntimeTimer tick = rt->every(1, 10ms, [&] { advance_wheel(1); });
+// ... 退出前：
+tick.cancel();
+rt->shutdown();
+```
+
+### 8.4 `is_io_thread`
+
+```cpp
+bool is_io_thread() const noexcept;
+```
+
+当前线程是否属于这个 `Runtime` 的任意一条 io 线程。可用于避免在 io 回调里
+自等待 / 做耗时阻塞工作。

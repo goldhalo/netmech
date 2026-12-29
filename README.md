@@ -22,7 +22,11 @@
 | **一个对象一条连接** | TCP 是 `Conn`，UDP 是 `UdpEndpoint`，没有隐藏的"会话表"要维护 |
 | **回调天然串行** | 每条连接绑定一个 `io_context`，**1 context = 1 线程**，同一连接的回调不会并发 |
 | **反压语义明确** | `write()` 返回 `false` 表示"没受理"，不是出错，也**不会断链** |
+| **散集写一帧一笔** | `write_parts()` 把"头 + 多个消息块"作为一笔请求：整体受理、只回调一次，底层仍可批写 |
+| **写结果可归因** | `try_write*()` 区分 `buffer_full` / `link_closed` / `invalid_argument`；`write_queue_stats()` 给出当前量、峰值与拒绝数 |
 | **失败可归因** | 每笔操作的完成回调恰好一次，带缓冲区原样归还；不会静默丢弃 |
+| **可注入的调度底座** | `Runtime::post/after/every` 把定时与投递放在指定 io 线程，不需要上层再维护一套 `io_context` |
+| **原生 socket 逃生口** | `Config::socket_option_hook` 按监听 / 接受 / 主动连接三种角色交出原始句柄，可设 `SO_KEEPALIVE` 等平台选项 |
 | **双平台验证** | MSVC 与 GCC 下全量用例通过、零警告 |
 
 ---
@@ -240,6 +244,9 @@ bool on_open(std::shared_ptr<Conn> ep) override {
 
 第三种是**反压**——正确反应是等下一个 `on_write` 之后再试，而不是放弃或断链。
 `Conn::set_send_queue_limit()` 可调阈值（默认 2 MiB / 256 笔）。
+需要区分"队列满"与"连接已断"时用 `try_write()`（返回 `buffer_full` /
+`link_closed` / `invalid_argument`）；`write_queue_stats()` 可读到当前排队量、
+历史峰值和满队列拒绝次数。
 
 ### ③ `close()` 的行为由 `Config::linger_zero` 决定
 
@@ -250,6 +257,87 @@ bool on_open(std::shared_ptr<Conn> ep) override {
 
 > 注意：`linger_zero = false` 时主动关闭方会进入 TIME_WAIT（约 2 分钟）。
 > 如果连接建立速率超过 **~136 次/秒**，Windows 的 16384 个动态端口会被耗尽。
+
+## 散集写、Runtime 调度与 socket 选项（v0.92 新增）
+
+### 一帧一笔：`write_parts`
+
+协议帧常常是"固定帧头 + 多个消息块"。逐块 `write()` 会把一帧拆成多笔请求，队列满时
+还可能只发出去半帧。`write_parts()` 把整组缓冲区作为**一笔**请求：
+
+```cpp
+class Framer : public ConnHandler, public WritePartsHandler {
+    WritePartsHandler* write_parts_handler() noexcept override { return this; }
+
+    void on_write_parts(std::error_code ec, WriteView bufs, std::size_t n) override {
+        // 整帧完成或失败才回调一次；bufs.parts[0..bufs.count) 原样归还。
+    }
+};
+
+const ConstBuf parts[3] = {
+    {nullptr, &header, sizeof(header)},
+    {nullptr, body.data(), body.size()},
+    {nullptr, trailer.data(), trailer.size()},
+};
+const std::error_code ec = conn->try_write_parts(parts, 3);
+// 空 = 已受理；buffer_full = 等 on_write_parts 后重试；link_closed = 连接已断。
+```
+
+底层仍会把多个请求合并成一次 `writev/WSASend`，也会把一笔大请求拆成多次系统调用，
+但**完成回调永远按"逻辑请求"恰好一次**。发送队列按笔计数，不按缓冲区个数。
+
+### Runtime 定时 / 投递
+
+上层协议栈需要自己的时间轮 tick、定时清扫或"回到某个 io 线程"时，不必再维护第二套
+`io_context`：
+
+```cpp
+Runtime::Options opt;
+opt.io_threads = 4;
+opt.on_thread_start = [](std::size_t index) { /* set thread name / tls guard */ };
+auto rt = Runtime::create(opt);
+
+rt->post(0, [] { /* 在 0 号 io 线程执行 */ });
+
+RuntimeTimer tick = rt->every(0, 10ms, [&] { advance_wheel(); });
+tick.cancel();          // 周期任务必须显式取消；释放句柄不会取消
+rt->shutdown();
+```
+
+`after()` 是一次性定时；`cancel()` 线程安全且幂等；`RuntimeTimer` 句柄只是令牌，
+**不拥有**定时器。详见 [`docs/API.md`](docs/API.md) 第 8 节。
+
+### socket 选项钩子
+
+跨平台选项之外还想设置 `SO_KEEPALIVE`、`SO_RCVTIMEO` 等平台选项时，用
+`Mechanism::Config::socket_option_hook`：
+
+```cpp
+Mechanism::Config cfg;
+cfg.socket_option_hook = [](std::uintptr_t handle, SocketRole role) -> std::error_code {
+#if defined(_WIN32)
+    SOCKET s = static_cast<SOCKET>(handle);
+    int on = 1;
+    if (::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE,
+                     reinterpret_cast<const char*>(&on), sizeof(on)) != 0) {
+        return {WSAGetLastError(), std::system_category()};
+    }
+#else
+    int s = static_cast<int>(handle);
+    int on = 1;
+    if (::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) != 0) {
+        return {errno, std::generic_category()};
+    }
+#endif
+    (void)role;    // listener / accepted / connecting
+    return {};
+};
+auto mech = Mechanism::create(cfg);
+```
+
+`role` 用来区分监听 socket、已 accept 的连接和主动连接。回调在 netmech 自己的选项
+之后、业务接管之前执行；失败时 `listen()` / `connect()` 同步返回错误，accepted
+路径则走 `Linkable::on_accept_failed()`。回调可能并发执行，必须线程安全。
 
 ---
 
@@ -400,6 +488,8 @@ include/netmech/    公共头
   iohandler.hpp       ConnHandler（单连接协议处理器）
   linkable.hpp        Linkable（新连接交给谁）
   mechanism.hpp       Mechanism（运行时：listen / connect / 按 id 操作）
+  runtime.hpp         Runtime（可注入 io 运行时）、post / 定时 / 线程启动钩子
+  socket_options.hpp  SocketRole / SocketOptionHook（原生 socket 选项扩展）
   udp.hpp             UdpEndpoint / UdpHandler / UdpConfig
                       （含端点级定时回调 set_timer 与端口探测）
   net.hpp             汇总头，业务代码只需要包含它
