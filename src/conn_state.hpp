@@ -299,6 +299,8 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
 
     /// 在 io 线程上真正把请求放入队列并启动发送。
     void do_accept_write(WriteQueue::Request req);
+    /// io 线程上的单次唤醒：把 write_inbox 中已入队的请求搬到 writes.pending 并启动发送。
+    void on_write_wake();
     void pump_write();
     void handle_write_done(const error_code_t& ec, std::size_t n);
 
@@ -468,6 +470,14 @@ struct Conn::Impl : public std::enable_shared_from_this<Conn::Impl> {
     // ---- 读写状态（仅在该连接的 io 线程内访问）----
     ReadQueue                      reads;
     WriteQueue                     writes;
+
+    // ---- 写受理 inbox（简单发送队列；受 quota_mutex 保护）----
+    //  调用线程在 quota_mutex 内完成"配额 + 入队 + 决定是否需要唤醒"；只有当前
+    //  没有唤醒任务时才 asio::post 一次 on_write_wake。同一批生产者的写请求共享
+    //  这次唤醒，不再每笔 write 各 post 一次。
+    std::deque<WriteQueue::Request> write_inbox;
+    /// 是否已有一个 on_write_wake 任务在途/正在执行（仅 quota_mutex 内访问）。
+    bool                           write_pump_scheduled = false;
 
     // ---- 配额锁：同时保护"写预留"与"投递顺序"（A-03）----
     mutable std::mutex             quota_mutex;

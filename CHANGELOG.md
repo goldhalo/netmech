@@ -68,6 +68,24 @@
   或交付之前调用；listener 失败让 `listen()` 返回错误，connecting 失败让 `connect()`
   返回错误，accepted 失败触发 `Linkable::on_accept_failed()`。
 
+### 变更
+
+**写请求合并唤醒（每批一次 `asio::post`）**
+
+- `Conn::Impl` 增加受既有 `quota_mutex` 保护的 `write_inbox`
+  （`std::deque<WriteQueue::Request>`）和 `write_pump_scheduled`；`write()` 仍在锁内
+  完成配额判定与入队，只有当前没有唤醒任务时才 `post` 一次 `on_write_wake`，同一批
+  写入共享该唤醒，io 线程一次 `swap` 后交给既有 16 笔/64KB 批量提交。配额、统计、
+  跨线程严格 FIFO 与缓冲区生命周期语义不变，不引入第三方位。
+- 关闭时在 `quota_mutex` 内把 inbox 追加到 `writes.pending` 之后按 FIFO 冲刷；补充
+  `retired_handler` 快照，覆盖 `on_open` 返回 false 时已受理写的错误回调。
+- 基准（100 连接 × 20000 条 × 64B 单向 sink，四臂同轮交替）：相对 main 基线，
+  Windows +32.0%~34.2%，Linux/WSL +12.5%~15.0%；RIMI perf sync/closure 与基线
+  基本持平，oneway 客户端 +8.0%。详见 `docs/design/simple-write-queue-experiment.md`。
+- 测试：新增 `test_conn_write_close_race.cpp`（100 轮 × 4 写线程并发 `write/close`，
+  验证受理即恰好一次 `on_write`）；`netmech_ut` Windows 114 用例 / 2323 断言、
+  Linux 114 用例 / 2379 断言全过；8s soak 两端通过。
+
 ### 测试
 
 - 新增 `test_conn_parts.cpp`（散集写/混合 FIFO/跨 batch/关闭归还/非法参数/队列满与统计），

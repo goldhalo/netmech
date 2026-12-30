@@ -254,22 +254,31 @@ std::error_code Conn::Impl::enqueue_write_request(WriteQueue::Request&& req)
     ++reserved_count;
 
     try {
-        // ★ 强自持：任务捕获 Impl 的强引用 → 连接活到任务执行，
-        //   关闭流程（冲刷挂起回调 / on_close / on_linkdown）必定执行。
-        std::shared_ptr<Conn::Impl> state = self_ref();
-        if (!state) {
-            reserved_bytes -= bytes;
-            --reserved_count;
-            return make_boost_error_code(NetErrc::link_closed);
+        if (!write_pump_scheduled) {
+            // 先投递唤醒、后入队：on_write_wake 需要拿 quota_mutex 才能摘 inbox，
+            // 而本线程尚未释放锁，因此它不可能在请求入队前看到空队列而提前退出。
+            // 这样 post 抛异常时请求尚未进 inbox，仍能按"未受理"回滚配额。
+            //
+            // ★ 强自持：任务捕获 Impl 的强引用 → 连接活到任务执行。
+            std::shared_ptr<Conn::Impl> state = self_ref();
+            if (!state) {
+                reserved_bytes -= bytes;
+                --reserved_count;
+                return make_boost_error_code(NetErrc::link_closed);
+            }
+            asio::post(transport->get_executor(),
+                       [impl = std::move(state)]() mutable {
+                           impl->on_write_wake();
+                       });
+            write_pump_scheduled = true;
         }
-        // req 按值移动：其中的 owner 引用计数 +1，库因此持有这些内存直到
-        // 完成回调；单缓冲路径同样不再需要裸指针。
-        asio::post(transport->get_executor(),
-                   [impl = std::move(state), req = std::move(req)]() mutable {
-                       impl->do_accept_write(std::move(req));
-                   });
-        // 峰值只在请求**真正受理**（投递成功）后记录：投递抛异常时配额会回滚，
-        // 不应把一次失败尝试算进历史峰值。持有 quota_mutex，其他写者看不到中间态。
+
+        // 请求先进入 inbox，由唯一的 on_write_wake 搬到 writes.pending；同一批
+        // 写入共享一次唤醒，而不是每笔 write 各 post 一个 do_accept_write 任务。
+        // Request 的 owner 引用计数保留到回调，缓冲生命周期语义不变。
+        write_inbox.push_back(std::move(req));
+
+        // 峰值只在请求**真正入队**后记录（配额与入队在同一把锁内）。
         if (static_cast<std::uint64_t>(reserved_count) > peak_reserved_requests) {
             peak_reserved_requests = static_cast<std::uint64_t>(reserved_count);
         }
@@ -277,7 +286,7 @@ std::error_code Conn::Impl::enqueue_write_request(WriteQueue::Request&& req)
             peak_reserved_bytes = static_cast<std::uint64_t>(reserved_bytes);
         }
     } catch (...) {
-        // 投递失败（io_context 已停止）：回滚配额，按未受理返回。
+        // 投递/入队失败：回滚配额，按未受理返回。
         reserved_bytes -= bytes;
         --reserved_count;
         return make_boost_error_code(NetErrc::link_closed);
@@ -300,6 +309,23 @@ void Conn::Impl::do_accept_write(WriteQueue::Request req)
     writes.push(std::move(req));
     write_requests.fetch_add(1, std::memory_order_relaxed);
     pump_write();
+}
+
+void Conn::Impl::on_write_wake()
+{
+    // 一次唤醒把 inbox 当前已入队的全部请求搬到 io 线程私有队列。
+    // 摘取 + 清 scheduled 都在 quota_mutex 内：生产者若在之后入队，会看到
+    // scheduled=false 并 post 下一次唤醒；若在之前入队，则被本次 swap 一并带走。
+    std::deque<WriteQueue::Request> batch;
+    {
+        std::lock_guard<std::mutex> lock(quota_mutex);
+        batch.swap(write_inbox);
+        write_pump_scheduled = false;
+    }
+
+    for (auto& req : batch) {
+        do_accept_write(std::move(req));
+    }
 }
 
 void Conn::Impl::pump_write()
@@ -1194,10 +1220,34 @@ void Conn::Impl::do_close(const error_code_t& reason) noexcept
     recv_ka.timer.cancel(ignored);
     send_ka.timer.cancel(ignored);
 
+    // 2.5) on_open 返回 false / 抛异常时 handler_inited 仍为 false。旧路径里，
+    //      on_open 期间受理的写请求是一个稍后才执行的 post 任务；do_close 先跑完
+    //      finish_handler() 留下 retired_handler，任务随后用它派发错误回调。
+    //      现在 inbox 请求会在本次 do_close 内同步冲刷，因此必须先把 handler 放进
+    //      退休快照，否则 notify_write/notify_read 会因 !handler_inited 静默丢弃。
+    //      （此时不调用 on_close —— on_open 未成功，契约不配平。）
+    if (handler && !handler_inited) {
+        retired_handler = std::move(handler);
+    }
+
     // 3) 收集未完成的读/写请求：**必须各自被回调恰好一次**（非 0 错误码）。
     //    旧实现直接 fini() 掉队列，用户回调静默丢失。
     std::optional<ReadQueue::Request> read_req = reads.take_in_flight();
     std::deque<WriteQueue::Request>  write_reqs = writes.drain();
+    {
+        // 已受理但尚未被 on_write_wake 搬走的请求（inbox）。它们晚于 writes.pending
+        // 中的请求被受理，因此追加到队尾以保持 FIFO。必须在 quota_mutex 内摘取：
+        // 生产者也是在该锁内入队的；closing 已置位后新生产者只会得到拒绝。
+        std::deque<WriteQueue::Request> inbox_batch;
+        {
+            std::lock_guard<std::mutex> lock(quota_mutex);
+            inbox_batch.swap(write_inbox);
+            write_pump_scheduled = false;
+        }
+        for (auto& req : inbox_batch) {
+            write_reqs.push_back(std::move(req));
+        }
+    }
     has_pending_read.store(false, std::memory_order_release);
 
     const error_code_t user_ec = normalize_close_error(reason);
@@ -1214,9 +1264,8 @@ void Conn::Impl::do_close(const error_code_t& reason) noexcept
         notify_write_request(user_ec, req, req.sent);
     }
 
-    // 5.5) 此时队列中的请求已全部归还；再清一次，兜底覆盖“已受理但投递到
-    //      io 线程、尚未执行的 do_accept_write 任务”仍占着的配额。这些任务
-    //      稍后看到 closing 会再次 release（clamp 后为 0）。
+    // 5.5) 此时写队列与 inbox 中的请求已全部归还；再清一次，兜底覆盖仍登记在
+    //      write_pump_scheduled 下、但尚未执行的唤醒任务（它稍后只会看到空 inbox）。
     release_all_quota();
 
     // 6) on_close：只有 on_open 成功过的 handler 才配平调用。
